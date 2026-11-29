@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { PrepTimeSource } from '@prisma/client';
+import { KitchenDeliveryPolicy, PrepTimeSource } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   HISTORICAL_MIN_DAYS,
@@ -12,9 +12,15 @@ import { UpdateKitchenSettingsDto } from './dto/update-kitchen-settings.dto';
 export interface KitchenHistoricalStats {
   /** Mediana de minutos reales de preparación; `null` sin muestras. */
   averageMinutes: number | null;
-  /** Rondas con inicio y fin de preparación dentro de la ventana. */
+  /** Mediana de minutos entre listo y entregado; `null` sin muestras. */
+  averageDeliveryMinutes: number | null;
+  /** Mediana de minutos retenido después de listo; `null` sin muestras. */
+  averageHoldMinutes: number | null;
+  /** Muestras usadas para la mediana de preparación. */
   samples: number;
-  /** Días desde la primera ronda completada. */
+  /** Muestras de artículos con tiempos completos. */
+  itemSamples: number;
+  /** Días desde la primera muestra. */
   days: number;
   minRounds: number;
   minDays: number;
@@ -60,6 +66,13 @@ export class KitchenService {
       throw new NotFoundException('Organización no encontrada');
     }
 
+    const branch = branchId
+      ? await this.prisma.branch.findFirst({
+          where: { id: branchId, organizationId },
+          select: { kitchenDeliveryPolicy: true },
+        })
+      : null;
+
     const historical = await this.prepStats(organizationId, branchId);
     const useHistorical =
       organization.kitchenPrepSource === PrepTimeSource.HISTORICAL &&
@@ -70,6 +83,8 @@ export class KitchenService {
       prepMinutes: organization.kitchenPrepMinutes,
       source: organization.kitchenPrepSource,
       suggestOrder: organization.kitchenSuggestOrder,
+      deliveryPolicy:
+        branch?.kitchenDeliveryPolicy ?? KitchenDeliveryPolicy.TOGETHER,
       historical,
       /** Tiempo base que se está usando de verdad en este momento. */
       effectiveMinutes:
@@ -153,10 +168,12 @@ export class KitchenService {
   }
 
   /**
-   * Promedio real de preparación y avance de la calibración.
+   * Promedio real de preparación y entrega por artículo.
    *
-   * `startedAt → readyAt` es el tiempo que la cocina tardó de verdad en la
-   * ronda. Se usa la mediana para que un pedido atípico no mueva el número.
+   * La preparación se mide `kitchenStartedAt → kitchenReadyAt`; la entrega,
+   * `kitchenReadyAt → kitchenDeliveredAt`; la retención, `ready → released`.
+   * Se usa la mediana para que un pedido atípico no mueva el número. Si aún no
+   * hay artículos con tiempos completos, cae al histórico por ronda.
    */
   async prepStats(
     organizationId: string | null,
@@ -165,7 +182,10 @@ export class KitchenService {
     if (!organizationId) {
       return {
         averageMinutes: null,
+        averageDeliveryMinutes: null,
+        averageHoldMinutes: null,
         samples: 0,
+        itemSamples: 0,
         days: 0,
         minRounds: HISTORICAL_MIN_ROUNDS,
         minDays: HISTORICAL_MIN_DAYS,
@@ -184,7 +204,23 @@ export class KitchenService {
       Date.now() - HISTORICAL_WINDOW_DAYS * 86_400_000,
     );
 
-    const [rounds, first] = await Promise.all([
+    const [items, rounds, firstItem, firstRound] = await Promise.all([
+      this.prisma.orderItem.findMany({
+        where: {
+          orderRound: scope,
+          kitchenStartedAt: { not: null, gte: since },
+          kitchenReadyAt: { not: null },
+        },
+        select: {
+          kitchenStartedAt: true,
+          kitchenReadyAt: true,
+          kitchenHeldAt: true,
+          kitchenReleasedAt: true,
+          kitchenDeliveredAt: true,
+        },
+        orderBy: { kitchenStartedAt: 'desc' },
+        take: 10_000,
+      }),
       this.prisma.orderRound.findMany({
         where: {
           ...scope,
@@ -194,6 +230,15 @@ export class KitchenService {
         select: { startedAt: true, readyAt: true },
         orderBy: { startedAt: 'desc' },
         take: 5_000,
+      }),
+      this.prisma.orderItem.findFirst({
+        where: {
+          orderRound: scope,
+          kitchenStartedAt: { not: null },
+          kitchenReadyAt: { not: null },
+        },
+        orderBy: { kitchenStartedAt: 'asc' },
+        select: { kitchenStartedAt: true },
       }),
       this.prisma.orderRound.findFirst({
         where: {
@@ -206,7 +251,24 @@ export class KitchenService {
       }),
     ]);
 
-    const durations = rounds
+    const validMinutes = (value: number) => value > 0 && value <= 24 * 60;
+    const itemDurations = items
+      .filter(
+        (
+          item,
+        ): item is typeof item & {
+          kitchenStartedAt: Date;
+          kitchenReadyAt: Date;
+        } =>
+          item.kitchenStartedAt !== null && item.kitchenReadyAt !== null,
+      )
+      .map(
+        (item) =>
+          (item.kitchenReadyAt.getTime() - item.kitchenStartedAt.getTime()) /
+          60_000,
+      )
+      .filter(validMinutes);
+    const roundDurations = rounds
       .filter(
         (round): round is { startedAt: Date; readyAt: Date } =>
           round.startedAt !== null && round.readyAt !== null,
@@ -215,19 +277,67 @@ export class KitchenService {
         (round) =>
           (round.readyAt.getTime() - round.startedAt.getTime()) / 60_000,
       )
-      .filter((value) => value > 0 && value <= 24 * 60);
+      .filter(validMinutes);
+    const deliveryDurations = items
+      .filter(
+        (
+          item,
+        ): item is typeof item & {
+          kitchenReadyAt: Date;
+          kitchenDeliveredAt: Date;
+        } =>
+          item.kitchenReadyAt !== null &&
+          item.kitchenDeliveredAt !== null,
+      )
+      .map(
+        (item) =>
+          (item.kitchenDeliveredAt.getTime() -
+            item.kitchenReadyAt.getTime()) /
+          60_000,
+      )
+      .filter(validMinutes);
+    const holdDurations = items
+      .filter(
+        (
+          item,
+        ): item is typeof item & {
+          kitchenReadyAt: Date;
+          kitchenReleasedAt: Date;
+        } =>
+          item.kitchenHeldAt !== null &&
+          item.kitchenReadyAt !== null &&
+          item.kitchenReleasedAt !== null,
+      )
+      .map(
+        (item) =>
+          (item.kitchenReleasedAt.getTime() -
+            item.kitchenReadyAt.getTime()) /
+          60_000,
+      )
+      .filter(validMinutes);
 
-    const average = median(durations);
-    const days = first?.startedAt
-      ? Math.floor((Date.now() - first.startedAt.getTime()) / 86_400_000) + 1
+    const useItems = itemDurations.length > 0;
+    const durations = useItems ? itemDurations : roundDurations;
+    const firstStarted = useItems
+      ? firstItem?.kitchenStartedAt
+      : firstRound?.startedAt;
+    const days = firstStarted
+      ? Math.floor((Date.now() - firstStarted.getTime()) / 86_400_000) + 1
       : 0;
+    const average = median(durations);
     const available =
       durations.length >= HISTORICAL_MIN_ROUNDS || days >= HISTORICAL_MIN_DAYS;
+
+    const toMinutes = (value: number | null) =>
+      value === null ? null : Math.max(0, Math.round(value * 10) / 10);
 
     return {
       averageMinutes:
         average === null ? null : Math.max(1, Math.round(average)),
+      averageDeliveryMinutes: toMinutes(median(deliveryDurations)),
+      averageHoldMinutes: toMinutes(median(holdDurations)),
       samples: durations.length,
+      itemSamples: itemDurations.length,
       days,
       minRounds: HISTORICAL_MIN_ROUNDS,
       minDays: HISTORICAL_MIN_DAYS,

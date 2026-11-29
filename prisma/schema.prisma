@@ -52,6 +52,14 @@ enum KitchenMode {
   ADVANCED
 }
 
+/// Cómo entrega cocina los artículos de una ronda.
+enum KitchenDeliveryPolicy {
+  /// Cada artículo se entrega en cuanto está listo.
+  PER_ITEM
+  /// Los listos se retienen hasta que toda la ronda está lista.
+  TOGETHER
+}
+
 enum KitchenPositionLevel {
   MANAGEMENT
   CHEF_DE_PARTIE
@@ -486,6 +494,8 @@ model Branch {
   isActive             Boolean     @default(true)
   /// Modo de cocina de la sucursal. No hay modo a nivel organización.
   kitchenMode          KitchenMode @default(GENERAL)
+  /// Entrega por artículo o reteniendo hasta completar la ronda.
+  kitchenDeliveryPolicy KitchenDeliveryPolicy @default(TOGETHER)
   /// Porcentaje de propina sugerido en el POS (0 = sin sugerencia).
   defaultTipPercent    Int         @default(0)
   /// Plantilla del ticket de la sucursal. `null` = plantilla por defecto.
@@ -1376,6 +1386,10 @@ model Order {
   idempotencyKey  String?      @unique
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt
+  /// Momento del cierre; base de la ventana para registrar propina.
+  closedAt        DateTime?
+  /// Marca cuando la propina posterior al cierre quedó registrada o descartada.
+  tipRegisteredAt DateTime?
 
   organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   branch       Branch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
@@ -1391,6 +1405,7 @@ model Order {
   @@unique([branchId, ticketUid])
   @@index([organizationId, createdAt])
   @@index([organizationId, status, createdAt])
+  @@index([organizationId, status, closedAt])
   @@index([branchId, status, createdAt])
   @@index([branchId, createdAt])
   @@index([organizationId, ticketUid])
@@ -1570,6 +1585,18 @@ model OrderItem {
   guestName      String?
   /// Estación de cocina asignada al enviar la ronda (modo Avanzado).
   stationId      String?
+  /// Snapshot de los minutos de preparación al enviar la ronda.
+  prepMinutes    Int?
+  /// Estado de cocina por artículo (independiente del estado de la ronda).
+  kitchenStatus  KitchenItemStatus @default(PENDING)
+  kitchenStartedAt   DateTime?
+  kitchenReadyAt     DateTime?
+  /// Se llena cuando el artículo queda listo pero retenido por política TOGETHER.
+  kitchenHeldAt      DateTime?
+  /// Se llena cuando la retención se libera (automática o manual).
+  kitchenReleasedAt  DateTime?
+  kitchenDeliveredAt DateTime?
+  kitchenVoidReason  String?
 
   orderRound        OrderRound                  @relation(fields: [orderRoundId], references: [id], onDelete: Cascade)
   item              Item                        @relation("OrderItemRef", fields: [itemId], references: [id], onDelete: Restrict)
@@ -1583,6 +1610,8 @@ model OrderItem {
   kitchenTickets    KitchenTicketItem[]
 
   @@index([orderRoundId])
+  @@index([kitchenStatus])
+  @@index([orderRoundId, kitchenStatus])
   @@index([itemId])
   @@index([guestId])
 }

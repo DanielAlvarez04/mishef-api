@@ -69,6 +69,15 @@ export class OrdersController {
     return this.orders.create(user.organizationId, user.sub, dto, branchId);
   }
 
+  @ApiOperation({ summary: 'Cuentas cerradas recientes pendientes de propina' })
+  @Get('pending-tips')
+  pendingTips(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+  ) {
+    return this.orders.pendingTips(user.organizationId, branchId);
+  }
+
   @ApiOperation({ summary: 'Detalle de una cuenta con rondas e historial' })
   @Get(':id')
   get(@CurrentUser() user: JwtUser, @Param('id') id: string) {

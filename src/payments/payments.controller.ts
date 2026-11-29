@@ -24,6 +24,7 @@ import {
   ListPaymentsQueryDto,
   ReconcilePaymentDto,
   RegisterOfflineCardPaymentDto,
+  RegisterTipDto,
   VoidPaymentDto,
 } from './dto/payments.dto';
 
@@ -141,6 +142,19 @@ export class PaymentsController {
   @Post('orders/:id/close')
   close(@CurrentUser() user: JwtUser, @Param('id') id: string) {
     return this.payments.closeOrder(user.organizationId, user.sub, id);
+  }
+
+  @ApiOperation({
+    summary: 'Registrar la propina después de cerrar la cuenta',
+  })
+  @RequirePermissions('payments:register')
+  @Post('orders/:id/tip')
+  registerTip(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: RegisterTipDto,
+  ) {
+    return this.payments.registerTip(user.organizationId, user.sub, id, dto);
   }
 }
 

@@ -25,6 +25,7 @@ import {
   CreatePaymentDto,
   ReconcilePaymentDto,
   RegisterOfflineCardPaymentDto,
+  RegisterTipDto,
   VoidPaymentDto,
 } from './dto/payments.dto';
 import { ProviderPaymentRegistry } from './provider-payment.registry';
@@ -1166,7 +1167,7 @@ export class PaymentsService {
     await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.order.updateMany({
         where: { id: orderId, status: OrderStatus.OPEN },
-        data: { status: OrderStatus.CLOSED },
+        data: { status: OrderStatus.CLOSED, closedAt: new Date() },
       });
 
       if (claimed.count === 0) {
@@ -1224,10 +1225,146 @@ export class PaymentsService {
     return updated;
   }
 
+  /**
+   * Registra la propina después de cerrar la cuenta.
+   *
+   * La ventana es de 5 minutos desde `closedAt`. La propina se adjunta al pago
+   * confirmado de mayor importe para que caja y reportes la atribuyan al método
+   * y turno correctos. Un monto 0 marca la cuenta como revisada sin propina.
+   */
+  async registerTip(
+    organizationId: string | null,
+    userId: string,
+    orderId: string,
+    dto: RegisterTipDto,
+  ) {
+    if (!organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, organizationId },
+      include: {
+        payments: {
+          where: { status: PaymentStatus.CONFIRMED },
+          orderBy: { amount: 'desc' },
+        },
+      },
+    });
+
+    if (!order) {
+      throw new NotFoundException('Cuenta no encontrada');
+    }
+
+    if (order.status !== OrderStatus.CLOSED) {
+      throw new BadRequestException('La cuenta todavía está abierta');
+    }
+
+    if (!order.closedAt) {
+      throw new BadRequestException(
+        'La ventana para registrar propina ya expiró',
+      );
+    }
+
+    if (Date.now() - order.closedAt.getTime() > 5 * 60 * 1000) {
+      throw new BadRequestException(
+        'La ventana de 5 minutos para registrar propina ya expiró',
+      );
+    }
+
+    if (order.tipRegisteredAt) {
+      throw new ConflictException('La propina de esta cuenta ya fue registrada');
+    }
+
+    const payment = order.payments[0];
+
+    if (!payment) {
+      throw new BadRequestException(
+        'La cuenta no tiene un pago confirmado para asociar la propina',
+      );
+    }
+
+    if (Number(payment.tipAmount) > 0) {
+      throw new ConflictException('La cuenta ya tiene una propina registrada');
+    }
+
+    if (dto.tipRecipientId) {
+      const member = await this.prisma.membership.findFirst({
+        where: {
+          userId: dto.tipRecipientId,
+          organizationId,
+          isActive: true,
+        },
+        select: { id: true },
+      });
+
+      if (!member) {
+        throw new BadRequestException(
+          'Quien recibe la propina no pertenece al negocio',
+        );
+      }
+    }
+
+    const amount = new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
+    const hasTip = amount.gt(0);
+    const now = new Date();
+
+    await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.order.updateMany({
+        where: {
+          id: orderId,
+          status: OrderStatus.CLOSED,
+          tipRegisteredAt: null,
+        },
+        data: { tipRegisteredAt: now },
+      });
+
+      if (claimed.count === 0) {
+        throw new ConflictException(
+          'La propina de esta cuenta ya fue registrada',
+        );
+      }
+
+      await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          tipAmount: amount,
+          tipPercent:
+            hasTip && dto.tipPercent !== undefined && dto.tipPercent !== null
+              ? new Prisma.Decimal(dto.tipPercent).toDecimalPlaces(2)
+              : null,
+          tipSource: hasTip ? TipSource.CUSTOM : TipSource.NONE,
+          tipBaseAmount: hasTip ? order.total : null,
+          tipRecipientId: hasTip ? (dto.tipRecipientId ?? userId) : null,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          userId,
+          action: 'order.tip_registered',
+          entity: 'Order',
+          entityId: orderId,
+          newValues: {
+            paymentId: payment.id,
+            amount: amount.toFixed(2),
+            tipRecipientId: hasTip ? (dto.tipRecipientId ?? userId) : null,
+          },
+        },
+      });
+    });
+
+    return {
+      orderId,
+      paymentId: payment.id,
+      tipAmount: amount.toFixed(2),
+    };
+  }
+
   // --------------------------------------------------------------------------
   // Interno
   // --------------------------------------------------------------------------
-
   private async getOpenOrder(organizationId: string | null, orderId: string) {
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, organizationId },

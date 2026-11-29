@@ -210,3 +210,23 @@ export class ListPaymentsQueryDto {
   @Min(0)
   offset?: number;
 }
+
+/** Propina registrada después de cerrar la cuenta (ventana de 5 minutos). */
+export class RegisterTipDto {
+  /** 0 marca la cuenta como revisada sin propina. */
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  amount!: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  tipPercent?: number | null;
+
+  /** Quién recibe la propina; por defecto, quien la registra. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  tipRecipientId?: string;
+}

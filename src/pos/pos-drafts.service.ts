@@ -126,7 +126,7 @@ export class PosDraftsService implements OnModuleInit, OnModuleDestroy {
         branchId,
         expiresAt: { gt: new Date() },
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: { createdAt: 'asc' },
     });
 
     return drafts.map((draft) => this.toPayload(draft));

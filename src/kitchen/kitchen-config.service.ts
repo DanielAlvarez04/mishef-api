@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  KitchenDeliveryPolicy,
   KitchenMode,
   KitchenPositionLevel,
   Prisma,
@@ -132,7 +133,12 @@ export class KitchenConfigService {
     const branch = branchId
       ? await this.prisma.branch.findFirst({
           where: { id: branchId, organizationId: orgId },
-          select: { id: true, name: true, kitchenMode: true },
+          select: {
+            id: true,
+            name: true,
+            kitchenMode: true,
+            kitchenDeliveryPolicy: true,
+          },
         })
       : null;
 
@@ -182,6 +188,8 @@ export class KitchenConfigService {
 
     return {
       mode: branch?.kitchenMode ?? KitchenMode.GENERAL,
+      deliveryPolicy:
+        branch?.kitchenDeliveryPolicy ?? KitchenDeliveryPolicy.TOGETHER,
       branch: branch ? { id: branch.id, name: branch.name } : null,
       stations,
       positions,
@@ -239,6 +247,26 @@ export class KitchenConfigService {
     }
 
     return { mode, branchId: branch.id };
+  }
+
+  async updateDeliveryPolicy(
+    organizationId: string | null,
+    branchId: string | null,
+    policy: KitchenDeliveryPolicy,
+  ) {
+    const orgId = this.requireOrganization(organizationId);
+    const branch = await this.requireBranch(orgId, branchId);
+
+    if (branch.kitchenDeliveryPolicy === policy) {
+      return { policy, branchId: branch.id };
+    }
+
+    await this.prisma.branch.update({
+      where: { id: branch.id },
+      data: { kitchenDeliveryPolicy: policy },
+    });
+
+    return { policy, branchId: branch.id };
   }
 
   async seedPresets(organizationId: string | null) {
@@ -742,7 +770,11 @@ export class KitchenConfigService {
 
     const branch = await this.prisma.branch.findFirst({
       where: { id: branchId, organizationId },
-      select: { id: true, kitchenMode: true },
+      select: {
+        id: true,
+        kitchenMode: true,
+        kitchenDeliveryPolicy: true,
+      },
     });
 
     if (!branch) throw new NotFoundException('Sucursal no encontrada');

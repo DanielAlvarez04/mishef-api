@@ -14,6 +14,9 @@ function build(options: {
     branch: {
       findMany: jest.fn().mockResolvedValue([{ id: 'branch-1' }]),
     },
+    membership: {
+      findFirst: jest.fn().mockResolvedValue(null),
+    },
     $transaction: jest
       .fn()
       .mockRejectedValue(options.transactionError ?? new Error('stop')),

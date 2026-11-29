@@ -1,14 +1,18 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
+  Param,
   Patch,
+  Post,
   Query,
   Sse,
   UseGuards,
   type MessageEvent,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { KitchenItemStatus } from '@prisma/client';
 import { EMPTY, filter, map, type Observable } from 'rxjs';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
@@ -20,6 +24,10 @@ import { OrdersService } from './orders.service';
 import { OrdersEventsService, type OrderEvent } from './orders.events';
 import { KitchenService } from '../kitchen/kitchen.service';
 import { UpdateKitchenSettingsDto } from '../kitchen/dto/update-kitchen-settings.dto';
+import {
+  ReleaseKitchenItemDto,
+  TransitionKitchenItemDto,
+} from '../kitchen/dto/kitchen-item.dto';
 import { RequireFeature } from '../features/require-feature.decorator';
 
 @ApiTags('kitchen')
@@ -45,6 +53,84 @@ export class KitchenController {
     }
 
     return this.orders.kitchenRounds(user.organizationId, branchId);
+  }
+
+  @ApiOperation({ summary: 'Artículos activos de cocina' })
+  @Get('items')
+  items(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Query('status') status?: string,
+    @Query('stationId') stationId?: string,
+    @Query('delivery') delivery?: string,
+    @Query('history') history?: string,
+  ) {
+    let parsedStatus: KitchenItemStatus | undefined;
+
+    if (status) {
+      if (
+        !Object.values(KitchenItemStatus).includes(
+          status as KitchenItemStatus,
+        )
+      ) {
+        throw new BadRequestException('Estado de artículo inválido');
+      }
+
+      parsedStatus = status as KitchenItemStatus;
+    }
+
+    return this.orders.kitchenItems(user.organizationId, branchId, {
+      status: parsedStatus,
+      stationId: stationId?.trim() || undefined,
+      deliveryOnly: delivery === '1' || delivery === 'true',
+      history: history === '1' || history === 'true',
+    });
+  }
+
+  @ApiOperation({ summary: 'Cambiar el estado de un artículo en cocina' })
+  @RequirePermissions('kitchen:transition')
+  @Patch('items/:id/status')
+  transitionItem(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+    @Body() dto: TransitionKitchenItemDto,
+  ) {
+    return this.orders.transitionKitchenItem(
+      user,
+      branchId,
+      id,
+      dto.status,
+      dto.reason,
+    );
+  }
+
+  @ApiOperation({ summary: 'Entregar un artículo listo' })
+  @RequirePermissions('kitchen:deliver')
+  @Post('items/:id/deliver')
+  deliverItem(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+  ) {
+    return this.orders.transitionKitchenItem(
+      user,
+      branchId,
+      id,
+      KitchenItemStatus.DELIVERED,
+    );
+  }
+
+  @ApiOperation({ summary: 'Adelantar un artículo retenido' })
+  @RequirePermissions('kitchen:transition')
+  @Post('items/:id/release')
+  releaseItem(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+    @Body() dto: ReleaseKitchenItemDto,
+  ) {
+    return this.orders.releaseKitchenItem(user, branchId, id, dto.reason);
   }
 
   @ApiOperation({ summary: 'Configuración de tiempos y prioridad de cocina' })

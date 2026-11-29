@@ -26,6 +26,7 @@ import {
   CreateKitchenStationDto,
   UpdateKitchenAssignmentDto,
   UpdateKitchenCourseDto,
+  UpdateKitchenDeliveryPolicyDto,
   UpdateKitchenModeDto,
   UpdateKitchenPositionDto,
   UpdateKitchenRoutingDto,
@@ -57,6 +58,20 @@ export class KitchenConfigController {
     @Body() dto: UpdateKitchenModeDto,
   ) {
     return this.config.updateMode(user.organizationId, branchId, dto.mode);
+  }
+
+  @ApiOperation({ summary: 'Cambiar la entrega por artículo o conjunta' })
+  @Patch('delivery-policy')
+  updateDeliveryPolicy(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: UpdateKitchenDeliveryPolicyDto,
+  ) {
+    return this.config.updateDeliveryPolicy(
+      user.organizationId,
+      branchId,
+      dto.policy,
+    );
   }
 
   @ApiOperation({ summary: 'Crear los puestos preset de la brigada' })

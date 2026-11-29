@@ -13,6 +13,7 @@ import {
   MinLength,
 } from 'class-validator';
 import {
+  KitchenDeliveryPolicy,
   KitchenMode,
   KitchenPositionLevel,
 } from '@prisma/client';
@@ -22,6 +23,11 @@ const CODE = /^[A-Z0-9][A-Z0-9_-]{1,39}$/;
 export class UpdateKitchenModeDto {
   @IsEnum(KitchenMode)
   mode!: KitchenMode;
+}
+
+export class UpdateKitchenDeliveryPolicyDto {
+  @IsEnum(KitchenDeliveryPolicy)
+  policy!: KitchenDeliveryPolicy;
 }
 
 export class CreateKitchenStationDto {

@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import {
   InventoryMovementType,
+  KitchenDeliveryPolicy,
   KitchenItemStatus,
   KitchenMode,
   KitchenTicketStatus,
@@ -249,6 +250,15 @@ export interface OrderFilters {
   status?: OrderStatus;
   limit?: number;
   offset?: number;
+}
+
+export interface KitchenItemFilters {
+  status?: KitchenItemStatus;
+  stationId?: string;
+  /** Solo artículos listos y liberados para entregar desde el POS. */
+  deliveryOnly?: boolean;
+  /** Incluye entregados recientes para el historial de la pestaña. */
+  history?: boolean;
 }
 
 export interface ConsumptionWarning {
@@ -602,8 +612,50 @@ export class OrdersService {
       .then((orders) => orders.map((order) => this.withBalance(order)));
   }
 
-  async get(organizationId: string | null, orderId: string) {
-    const order = await this.prisma.order.findFirst({
+  /**
+   * Cuentas cerradas en los últimos 5 minutos sin propina registrada.
+   *
+   * El POS las mantiene en «Cuentas pendientes» para que el mesero registre la
+   * propina después de liberar la mesa. Si la cuenta ya tiene propina en un
+   * pago confirmado, no aparece.
+   */
+  pendingTips(organizationId: string | null, branchId: string | null = null) {
+    const cutoff = new Date(Date.now() - 5 * 60 * 1000);
+
+    return this.prisma.order.findMany({
+      where: {
+        organizationId: organizationId ?? undefined,
+        ...(branchId ? { branchId } : {}),
+        status: OrderStatus.CLOSED,
+        tipRegisteredAt: null,
+        closedAt: { gte: cutoff },
+        payments: {
+          none: {
+            status: PaymentStatus.CONFIRMED,
+            tipAmount: { gt: 0 },
+          },
+        },
+      },
+      select: {
+        id: true,
+        tableNumber: true,
+        partySize: true,
+        isTakeaway: true,
+        channel: true,
+        customerName: true,
+        ticketNumber: true,
+        status: true,
+        total: true,
+        createdAt: true,
+        closedAt: true,
+        guests: { orderBy: { sortOrder: 'asc' } },
+      },
+      orderBy: { closedAt: 'asc' },
+      take: 50,
+    });
+  }
+
+  async get(organizationId: string | null, orderId: string) {    const order = await this.prisma.order.findFirst({
       where: { id: orderId, organizationId },
       include: orderInclude,
     });
@@ -643,6 +695,13 @@ export class OrdersService {
                 notes: true,
                 guestId: true,
                 guestName: true,
+                prepMinutes: true,
+                kitchenStatus: true,
+                kitchenStartedAt: true,
+                kitchenReadyAt: true,
+                kitchenHeldAt: true,
+                kitchenReleasedAt: true,
+                kitchenDeliveredAt: true,
                 extras: {
                   select: { id: true, extraName: true, extraPrice: true },
                 },
@@ -1724,6 +1783,13 @@ export class OrdersService {
         );
       }
 
+      await this.mirrorRoundStatusToItems(
+        tx,
+        roundId,
+        dto.status,
+        dto.reason,
+      );
+
       const warnings =
         dto.status === OrderRoundStatus.PREPARING
           ? await this.consumeRound(tx, organizationId, userId, order, roundId)
@@ -2077,7 +2143,15 @@ export class OrdersService {
           });
         }
 
-        await this.syncRoundFromTickets(tx, roundId, user.sub);
+        await this.mirrorRoundStatusToItems(
+          tx,
+          roundId,
+          action === 'DELIVER'
+            ? OrderRoundStatus.DELIVERED
+            : OrderRoundStatus.CANCELLED,
+          action === 'CANCEL' ? 'Cancelada desde el POS' : undefined,
+        );
+        await this.syncRoundFromItems(tx, roundId, user.sub);
       } else {
         const claimed = await tx.orderRound.updateMany({
           where: { id: roundId, status: round.status },
@@ -2097,6 +2171,15 @@ export class OrdersService {
             'La ronda ya cambió de estado; recarga el POS',
           );
         }
+
+        await this.mirrorRoundStatusToItems(
+          tx,
+          roundId,
+          action === 'DELIVER'
+            ? OrderRoundStatus.DELIVERED
+            : OrderRoundStatus.CANCELLED,
+          action === 'CANCEL' ? 'Cancelada desde el POS' : undefined,
+        );
 
         await tx.orderStatusHistory.create({
           data: {
@@ -2426,20 +2509,1041 @@ export class OrdersService {
     });
   }
 
+  /**
+   * Cola de artículos activos para la vista «Por artículo».
+   *
+   * En modo Avanzado los artículos viven en tickets por estación; en General
+   * viven directamente en `OrderItem`. Ambos se reflejan en `OrderItem` para
+   * que la cola, el POS y los reportes lean una sola fuente.
+   */
+  async kitchenItems(
+    organizationId: string | null,
+    branchId: string | null = null,
+    filters: KitchenItemFilters = {},
+  ) {
+    const branch = branchId
+      ? await this.prisma.branch.findFirst({
+          where: { id: branchId, organizationId: organizationId ?? undefined },
+          select: { kitchenDeliveryPolicy: true },
+        })
+      : null;
+    const policy =
+      branch?.kitchenDeliveryPolicy ?? KitchenDeliveryPolicy.TOGETHER;
+    const recentCutoff = new Date(Date.now() - 4 * 60 * 60 * 1000);
+    const roundStatuses = filters.history
+      ? [
+          OrderRoundStatus.PENDING,
+          OrderRoundStatus.FIRED,
+          OrderRoundStatus.PREPARING,
+          OrderRoundStatus.READY,
+          OrderRoundStatus.PICKED_UP,
+          OrderRoundStatus.DELIVERED,
+        ]
+      : [
+          OrderRoundStatus.PENDING,
+          OrderRoundStatus.FIRED,
+          OrderRoundStatus.PREPARING,
+          OrderRoundStatus.READY,
+          OrderRoundStatus.PICKED_UP,
+        ];
+
+    const rows = await this.prisma.orderItem.findMany({
+      where: {
+        orderRound: {
+          status: { in: roundStatuses },
+          order: {
+            organizationId: organizationId ?? undefined,
+            ...(branchId ? { branchId } : {}),
+          },
+        },
+        ...(filters.status
+          ? { kitchenStatus: filters.status }
+          : filters.deliveryOnly
+            ? { kitchenStatus: KitchenItemStatus.READY }
+            : { kitchenStatus: { notIn: [KitchenItemStatus.DELIVERED, KitchenItemStatus.VOID] } }),
+        ...(filters.status === KitchenItemStatus.DELIVERED
+          ? { kitchenDeliveredAt: { gte: recentCutoff } }
+          : {}),
+        ...(filters.deliveryOnly
+          ? { kitchenDeliveredAt: null }
+          : {}),
+        ...(filters.deliveryOnly && policy === KitchenDeliveryPolicy.TOGETHER
+          ? { kitchenReleasedAt: { not: null } }
+          : {}),
+        ...(filters.deliveryOnly && policy === KitchenDeliveryPolicy.PER_ITEM
+          ? { kitchenHeldAt: null }
+          : {}),
+        ...(filters.stationId ? { stationId: filters.stationId } : {}),
+      },
+      include: {
+        extras: true,
+        options: true,
+        exclusions: {
+          include: { ingredient: { select: { id: true, name: true } } },
+        },
+        station: { select: { id: true, name: true } },
+        orderRound: {
+          select: {
+            id: true,
+            sentAt: true,
+            createdAt: true,
+            prioritizedAt: true,
+            order: {
+              select: {
+                id: true,
+                tableNumber: true,
+                channel: true,
+                customerName: true,
+                ticketNumber: true,
+                isTakeaway: true,
+                status: true,
+              },
+            },
+          },
+        },
+      },
+      orderBy: { id: 'asc' },
+      take: 500,
+    });
+
+    const maxPrepByRound = new Map<string, number>();
+
+    for (const row of rows) {
+      const prep = row.prepMinutes ?? 0;
+      maxPrepByRound.set(
+        row.orderRoundId,
+        Math.max(maxPrepByRound.get(row.orderRoundId) ?? 0, prep),
+      );
+    }
+
+    const items = rows.map((row) => {
+      const sentAt = row.orderRound.sentAt ?? row.orderRound.createdAt;
+      const prepMinutes = row.prepMinutes ?? 0;
+      const maxPrep = maxPrepByRound.get(row.orderRoundId) ?? prepMinutes;
+      const targetReadyAt =
+        policy === KitchenDeliveryPolicy.TOGETHER
+          ? new Date(sentAt.getTime() + maxPrep * 60_000)
+          : null;
+      const suggestedStartAt =
+        targetReadyAt === null
+          ? sentAt
+          : new Date(targetReadyAt.getTime() - prepMinutes * 60_000);
+      const held =
+        row.kitchenStatus === KitchenItemStatus.READY &&
+        row.kitchenHeldAt !== null &&
+        row.kitchenReleasedAt === null;
+
+      return {
+        id: row.id,
+        orderId: row.orderRound.order.id,
+        roundId: row.orderRound.id,
+        tableNumber: row.orderRound.order.tableNumber,
+        channel: row.orderRound.order.channel,
+        customerName: row.orderRound.order.customerName,
+        ticketNumber: row.orderRound.order.ticketNumber,
+        isTakeaway: row.orderRound.order.isTakeaway,
+        itemName: row.itemName,
+        variantName: row.variantName,
+        quantity: row.quantity,
+        notes: row.notes,
+        guestName: row.guestName,
+        stationId: row.stationId,
+        stationName: row.station?.name ?? null,
+        status: row.kitchenStatus,
+        held,
+        prepMinutes,
+        sentAt,
+        startedAt: row.kitchenStartedAt,
+        readyAt: row.kitchenReadyAt,
+        heldAt: row.kitchenHeldAt,
+        releasedAt: row.kitchenReleasedAt,
+        deliveredAt: row.kitchenDeliveredAt,
+        targetReadyAt,
+        suggestedStartAt,
+        prioritized: row.orderRound.prioritizedAt !== null,
+        policy,
+        extras: row.extras.map((extra) => ({
+          id: extra.id,
+          name: extra.extraName,
+        })),
+        options: row.options.map((option) => ({
+          id: option.id,
+          groupName: option.groupName,
+          optionName: option.optionName,
+          kitchenLabel: option.kitchenLabel,
+        })),
+        exclusions: row.exclusions.map((exclusion) => ({
+          id: exclusion.id,
+          name: exclusion.ingredient.name,
+        })),
+      };
+    });
+
+    if (filters.status === KitchenItemStatus.DELIVERED) {
+      items.sort(
+        (left, right) =>
+          new Date(right.deliveredAt ?? right.sentAt).getTime() -
+          new Date(left.deliveredAt ?? left.sentAt).getTime(),
+      );
+      return items;
+    }
+
+    items.sort((left, right) => {
+      if (left.prioritized !== right.prioritized) {
+        return left.prioritized ? -1 : 1;
+      }
+
+      if (policy === KitchenDeliveryPolicy.TOGETHER) {
+        return (
+          left.suggestedStartAt.getTime() -
+          right.suggestedStartAt.getTime()
+        );
+      }
+
+      return (
+        left.sentAt.getTime() - right.sentAt.getTime() ||
+        right.prepMinutes - left.prepMinutes
+      );
+    });
+
+    return items;
+  }
+
+  /**
+   * Mueve un artículo individual y refleja el cambio en su ticket (Avanzado)
+   * y en el estado agregado de la ronda.
+   */
+  async transitionKitchenItem(
+    user: JwtUser,
+    branchId: string | null,
+    orderItemId: string,
+    status: KitchenItemStatus,
+    reason?: string,
+  ) {
+    if (!user.organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const item = await this.prisma.orderItem.findFirst({
+      where: {
+        id: orderItemId,
+        orderRound: {
+          order: {
+            organizationId: user.organizationId,
+            ...(branchId ?? user.branchId
+              ? { branchId: branchId ?? user.branchId }
+              : {}),
+          },
+        },
+      },
+      include: {
+        orderRound: {
+          select: {
+            id: true,
+            orderId: true,
+            status: true,
+            sentAt: true,
+            createdAt: true,
+            order: {
+              select: {
+                id: true,
+                organizationId: true,
+                branchId: true,
+                tableNumber: true,
+                isTakeaway: true,
+                status: true,
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!item) throw new NotFoundException('Artículo de cocina no encontrado');
+
+    const allowed: Record<KitchenItemStatus, KitchenItemStatus[]> = {
+      [KitchenItemStatus.PENDING]: [
+        KitchenItemStatus.PREPARING,
+        KitchenItemStatus.VOID,
+      ],
+      [KitchenItemStatus.PREPARING]: [
+        KitchenItemStatus.READY,
+        KitchenItemStatus.VOID,
+      ],
+      [KitchenItemStatus.READY]: [
+        KitchenItemStatus.PICKED_UP,
+        KitchenItemStatus.DELIVERED,
+        KitchenItemStatus.VOID,
+      ],
+      [KitchenItemStatus.PICKED_UP]: [
+        KitchenItemStatus.DELIVERED,
+        KitchenItemStatus.VOID,
+      ],
+      [KitchenItemStatus.DELIVERED]: [],
+      [KitchenItemStatus.VOID]: [],
+    };
+
+    if (!allowed[item.kitchenStatus].includes(status)) {
+      throw new BadRequestException(
+        `No se puede pasar de ${item.kitchenStatus} a ${status}`,
+      );
+    }
+
+    if (
+      !(
+        [
+          OrderRoundStatus.PENDING,
+          OrderRoundStatus.FIRED,
+          OrderRoundStatus.PREPARING,
+          OrderRoundStatus.READY,
+          OrderRoundStatus.PICKED_UP,
+        ] as OrderRoundStatus[]
+      ).includes(item.orderRound.status)
+    ) {
+      throw new BadRequestException(
+        'La ronda no está disponible para cocina en este momento',
+      );
+    }
+
+    if (
+      status === KitchenItemStatus.DELIVERED &&
+      item.kitchenHeldAt !== null &&
+      item.kitchenReleasedAt === null
+    ) {
+      throw new BadRequestException(
+        'El artículo está retenido. Usa «Adelantar» antes de entregarlo.',
+      );
+    }
+
+    const branch = item.orderRound.order.branchId
+      ? await this.prisma.branch.findUnique({
+          where: { id: item.orderRound.order.branchId },
+          select: { kitchenDeliveryPolicy: true },
+        })
+      : null;
+    const policy =
+      branch?.kitchenDeliveryPolicy ?? KitchenDeliveryPolicy.TOGETHER;
+    const now = new Date();
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.orderItem.updateMany({
+        where: { id: orderItemId, kitchenStatus: item.kitchenStatus },
+        data: {
+          kitchenStatus: status,
+          ...(status === KitchenItemStatus.PREPARING &&
+          item.kitchenStartedAt === null
+            ? { kitchenStartedAt: now }
+            : {}),
+          ...(status === KitchenItemStatus.READY &&
+          item.kitchenReadyAt === null
+            ? { kitchenReadyAt: now }
+            : {}),
+          ...(status === KitchenItemStatus.DELIVERED
+            ? { kitchenDeliveredAt: now }
+            : {}),
+          ...(status === KitchenItemStatus.VOID
+            ? { kitchenVoidReason: reason?.trim() || null }
+            : {}),
+        },
+      });
+
+      if (claimed.count === 0) {
+        throw new ConflictException(
+          'El artículo ya cambió de estado; recarga la cocina',
+        );
+      }
+
+      if (status === KitchenItemStatus.PREPARING) {
+        await this.consumeRound(
+          tx,
+          user.organizationId,
+          user.sub,
+          {
+            tableNumber: item.orderRound.order.tableNumber,
+            isTakeaway: item.orderRound.order.isTakeaway,
+            branchId: item.orderRound.order.branchId,
+          },
+          item.orderRoundId,
+          { orderItemIds: [orderItemId] },
+        );
+      }
+
+      const ticketItem = await tx.kitchenTicketItem.findFirst({
+        where: {
+          orderItemId,
+          ticket: {
+            status: {
+              notIn: [
+                KitchenTicketStatus.DELIVERED,
+                KitchenTicketStatus.CANCELLED,
+              ],
+            },
+          },
+        },
+        select: { id: true, ticketId: true },
+      });
+
+      if (ticketItem) {
+        await tx.kitchenTicketItem.update({
+          where: { id: ticketItem.id },
+          data: {
+            status,
+            ...(status === KitchenItemStatus.VOID
+              ? { voidReason: reason?.trim() || null }
+              : {}),
+          },
+        });
+        await this.recomputeTicketFromItems(tx, ticketItem.ticketId, user);
+      }
+
+      if (
+        (status === KitchenItemStatus.READY ||
+          status === KitchenItemStatus.VOID ||
+          status === KitchenItemStatus.DELIVERED) &&
+        policy === KitchenDeliveryPolicy.TOGETHER
+      ) {
+        await this.applyTogetherHold(tx, item.orderRoundId);
+      } else if (status === KitchenItemStatus.READY) {
+        await tx.orderItem.update({
+          where: { id: orderItemId },
+          data: { kitchenHeldAt: null, kitchenReleasedAt: null },
+        });
+      }
+
+      const roundStatus = await this.syncRoundFromItems(
+        tx,
+        item.orderRoundId,
+        user.sub,
+      );
+
+      await tx.auditLog.create({
+        data: {
+          organizationId: user.organizationId,
+          userId: user.sub,
+          action: 'order.item_status',
+          entity: 'OrderItem',
+          entityId: orderItemId,
+          newValues: { status, roundStatus, reason: reason ?? null },
+        },
+      });
+
+      return { roundStatus, ticketId: ticketItem?.ticketId ?? null };
+    });
+
+    this.events.publish({
+      type: 'ROUND_UPDATED',
+      organizationId: user.organizationId,
+      branchId: item.orderRound.order.branchId,
+      orderId: item.orderRound.orderId,
+      roundId: item.orderRoundId,
+      status: result.roundStatus ?? undefined,
+    });
+
+    return {
+      orderItemId,
+      status,
+      roundStatus: result.roundStatus,
+      ticketId: result.ticketId,
+    };
+  }
+
+  /** Libera manualmente un artículo retenido para poder entregarlo antes. */
+  async releaseKitchenItem(
+    user: JwtUser,
+    branchId: string | null,
+    orderItemId: string,
+    reason?: string,
+  ) {
+    if (!user.organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const item = await this.prisma.orderItem.findFirst({
+      where: {
+        id: orderItemId,
+        orderRound: {
+          order: {
+            organizationId: user.organizationId,
+            ...(branchId ?? user.branchId
+              ? { branchId: branchId ?? user.branchId }
+              : {}),
+          },
+        },
+      },
+      select: {
+        id: true,
+        orderRoundId: true,
+        kitchenStatus: true,
+        kitchenHeldAt: true,
+        kitchenReleasedAt: true,
+        orderRound: {
+          select: {
+            orderId: true,
+            order: { select: { branchId: true } },
+          },
+        },
+      },
+    });
+
+    if (!item) throw new NotFoundException('Artículo de cocina no encontrado');
+
+    if (
+      item.kitchenStatus !== KitchenItemStatus.READY ||
+      item.kitchenHeldAt === null ||
+      item.kitchenReleasedAt !== null
+    ) {
+      throw new BadRequestException('El artículo no está retenido');
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+
+      await tx.orderItem.update({
+        where: { id: orderItemId },
+        data: { kitchenReleasedAt: now },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId: user.organizationId,
+          userId: user.sub,
+          action: 'order.item_released',
+          entity: 'OrderItem',
+          entityId: orderItemId,
+          newValues: { reason: reason?.trim() || null },
+        },
+      });
+    });
+
+    this.events.publish({
+      type: 'ROUND_UPDATED',
+      organizationId: user.organizationId,
+      branchId: item.orderRound.order.branchId,
+      orderId: item.orderRound.orderId,
+      roundId: item.orderRoundId,
+      status: OrderRoundStatus.PREPARING,
+    });
+
+    return { orderItemId, releasedAt: new Date().toISOString() };
+  }
+
+  /**
+   * Retiene los listos de una ronda con política TOGETHER, salvo que ya estén
+   * todos listos: en ese caso los libera a todos.
+   */
+  private async applyTogetherHold(
+    tx: Prisma.TransactionClient,
+    roundId: string,
+  ) {
+    const items = await tx.orderItem.findMany({
+      where: { orderRoundId: roundId, kitchenStatus: { not: KitchenItemStatus.VOID } },
+      select: { id: true, kitchenStatus: true },
+    });
+    const allReady = items.every(
+      (item) =>
+        item.kitchenStatus === KitchenItemStatus.READY ||
+        item.kitchenStatus === KitchenItemStatus.PICKED_UP ||
+        item.kitchenStatus === KitchenItemStatus.DELIVERED,
+    );
+    const now = new Date();
+
+    if (allReady) {
+      await tx.orderItem.updateMany({
+        where: {
+          orderRoundId: roundId,
+          kitchenStatus: KitchenItemStatus.READY,
+          kitchenReleasedAt: null,
+        },
+        data: { kitchenReleasedAt: now },
+      });
+      return;
+    }
+
+    await tx.orderItem.updateMany({
+      where: {
+        orderRoundId: roundId,
+        kitchenStatus: KitchenItemStatus.READY,
+        kitchenHeldAt: null,
+      },
+      data: { kitchenHeldAt: now },
+    });
+  }
+
+  /** Refleja una transición masiva de ronda en sus artículos. */
+  private async mirrorRoundStatusToItems(
+    tx: Prisma.TransactionClient,
+    roundId: string,
+    status: OrderRoundStatus,
+    reason?: string,
+  ) {
+    const now = new Date();
+    const itemStatus =
+      status === OrderRoundStatus.CANCELLED
+        ? KitchenItemStatus.VOID
+        : status === OrderRoundStatus.PREPARING
+          ? KitchenItemStatus.PREPARING
+          : status === OrderRoundStatus.READY
+            ? KitchenItemStatus.READY
+            : status === OrderRoundStatus.PICKED_UP
+              ? KitchenItemStatus.PICKED_UP
+              : status === OrderRoundStatus.DELIVERED
+                ? KitchenItemStatus.DELIVERED
+                : null;
+
+    if (!itemStatus) return;
+
+    if (itemStatus === KitchenItemStatus.PREPARING) {
+      await tx.orderItem.updateMany({
+        where: { orderRoundId: roundId, kitchenStatus: KitchenItemStatus.PENDING },
+        data: {
+          kitchenStatus: KitchenItemStatus.PREPARING,
+          kitchenStartedAt: now,
+        },
+      });
+      return;
+    }
+
+    if (itemStatus === KitchenItemStatus.READY) {
+      await tx.orderItem.updateMany({
+        where: {
+          orderRoundId: roundId,
+          kitchenStatus: {
+            in: [KitchenItemStatus.PENDING, KitchenItemStatus.PREPARING],
+          },
+        },
+        data: {
+          kitchenStatus: KitchenItemStatus.READY,
+          kitchenReadyAt: now,
+        },
+      });
+
+      if (await this.usesTogetherPolicy(tx, roundId)) {
+        await this.applyTogetherHold(tx, roundId);
+      }
+      return;
+    }
+
+    if (itemStatus === KitchenItemStatus.PICKED_UP) {
+      await tx.orderItem.updateMany({
+        where: {
+          orderRoundId: roundId,
+          kitchenStatus: KitchenItemStatus.READY,
+        },
+        data: { kitchenStatus: KitchenItemStatus.PICKED_UP },
+      });
+      return;
+    }
+
+    if (itemStatus === KitchenItemStatus.DELIVERED) {
+      await tx.orderItem.updateMany({
+        where: {
+          orderRoundId: roundId,
+          kitchenStatus: {
+            notIn: [KitchenItemStatus.DELIVERED, KitchenItemStatus.VOID],
+          },
+        },
+        data: {
+          kitchenStatus: KitchenItemStatus.DELIVERED,
+          kitchenDeliveredAt: now,
+        },
+      });
+      return;
+    }
+
+    await tx.orderItem.updateMany({
+      where: {
+        orderRoundId: roundId,
+        kitchenStatus: {
+          notIn: [KitchenItemStatus.DELIVERED, KitchenItemStatus.VOID],
+        },
+      },
+      data: {
+        kitchenStatus: KitchenItemStatus.VOID,
+        kitchenVoidReason: reason?.trim() || null,
+      },
+    });
+  }
+
+  /** Refleja una transición de ticket en los artículos que contiene. */
+  private async mirrorTicketStatusToItems(
+    tx: Prisma.TransactionClient,
+    orderItemIds: string[],
+    roundId: string,
+    status: KitchenTicketStatus,
+    reason?: string,
+  ) {
+    if (orderItemIds.length === 0) return;
+
+    const now = new Date();
+
+    if (status === KitchenTicketStatus.PREPARING) {
+      await tx.orderItem.updateMany({
+        where: {
+          id: { in: orderItemIds },
+          kitchenStatus: KitchenItemStatus.PENDING,
+        },
+        data: {
+          kitchenStatus: KitchenItemStatus.PREPARING,
+          kitchenStartedAt: now,
+        },
+      });
+      return;
+    }
+
+    if (status === KitchenTicketStatus.READY) {
+      await tx.orderItem.updateMany({
+        where: {
+          id: { in: orderItemIds },
+          kitchenStatus: {
+            in: [KitchenItemStatus.PENDING, KitchenItemStatus.PREPARING],
+          },
+        },
+        data: {
+          kitchenStatus: KitchenItemStatus.READY,
+          kitchenReadyAt: now,
+        },
+      });
+
+      if (await this.usesTogetherPolicy(tx, roundId)) {
+        await this.applyTogetherHold(tx, roundId);
+      }
+      return;
+    }
+
+    if (status === KitchenTicketStatus.PICKED_UP) {
+      await tx.orderItem.updateMany({
+        where: {
+          id: { in: orderItemIds },
+          kitchenStatus: KitchenItemStatus.READY,
+        },
+        data: { kitchenStatus: KitchenItemStatus.PICKED_UP },
+      });
+      return;
+    }
+
+    if (status === KitchenTicketStatus.DELIVERED) {
+      await tx.orderItem.updateMany({
+        where: {
+          id: { in: orderItemIds },
+          kitchenStatus: {
+            notIn: [KitchenItemStatus.DELIVERED, KitchenItemStatus.VOID],
+          },
+        },
+        data: {
+          kitchenStatus: KitchenItemStatus.DELIVERED,
+          kitchenDeliveredAt: now,
+        },
+      });
+      return;
+    }
+
+    await tx.orderItem.updateMany({
+      where: {
+        id: { in: orderItemIds },
+        kitchenStatus: {
+          notIn: [KitchenItemStatus.DELIVERED, KitchenItemStatus.VOID],
+        },
+      },
+      data: {
+        kitchenStatus: KitchenItemStatus.VOID,
+        kitchenVoidReason: reason?.trim() || null,
+      },
+    });
+  }
+
+  /** ¿La sucursal de la ronda usa entrega conjunta? */
+  private async usesTogetherPolicy(
+    tx: Prisma.TransactionClient,
+    roundId: string,
+  ) {
+    const round = await tx.orderRound.findUnique({
+      where: { id: roundId },
+      select: { order: { select: { branchId: true } } },
+    });
+    const branchId = round?.order.branchId;
+
+    if (!branchId) return false;
+
+    const branch = await tx.branch.findUnique({
+      where: { id: branchId },
+      select: { kitchenDeliveryPolicy: true },
+    });
+
+    return branch?.kitchenDeliveryPolicy === KitchenDeliveryPolicy.TOGETHER;
+  }
+
+  /** Recalcula el estado de una ronda a partir del estado de sus artículos. */
+  private async syncRoundFromItems(
+    tx: Prisma.TransactionClient,
+    roundId: string,
+    userId: string,
+  ) {
+    const [round, items] = await Promise.all([
+      tx.orderRound.findUnique({
+        where: { id: roundId },
+        select: { id: true, status: true },
+      }),
+      tx.orderItem.findMany({
+        where: { orderRoundId: roundId },
+        select: {
+          kitchenStatus: true,
+          kitchenStartedAt: true,
+          kitchenReadyAt: true,
+          kitchenDeliveredAt: true,
+        },
+      }),
+    ]);
+
+    if (!round) return null;
+
+    const active = items.filter(
+      (item) => item.kitchenStatus !== KitchenItemStatus.VOID,
+    );
+    let next: OrderRoundStatus;
+
+    if (active.length === 0) {
+      next = OrderRoundStatus.CANCELLED;
+    } else if (
+      active.every(
+        (item) => item.kitchenStatus === KitchenItemStatus.DELIVERED,
+      )
+    ) {
+      next = OrderRoundStatus.DELIVERED;
+    } else if (
+      active.every((item) =>
+        ([
+          KitchenItemStatus.READY,
+          KitchenItemStatus.PICKED_UP,
+          KitchenItemStatus.DELIVERED,
+        ] as KitchenItemStatus[]).includes(item.kitchenStatus),
+      )
+    ) {
+      next = OrderRoundStatus.READY;
+    } else if (
+      active.some((item) =>
+        ([
+          KitchenItemStatus.PREPARING,
+          KitchenItemStatus.READY,
+          KitchenItemStatus.PICKED_UP,
+          KitchenItemStatus.DELIVERED,
+        ] as KitchenItemStatus[]).includes(item.kitchenStatus),
+      )
+    ) {
+      next = OrderRoundStatus.PREPARING;
+    } else {
+      next = OrderRoundStatus.PENDING;
+    }
+
+    if (round.status === next) return next;
+
+    const started = items
+      .map((item) => item.kitchenStartedAt)
+      .filter((value): value is Date => value !== null);
+    const ready = items
+      .map((item) => item.kitchenReadyAt)
+      .filter((value): value is Date => value !== null);
+    const delivered = items
+      .map((item) => item.kitchenDeliveredAt)
+      .filter((value): value is Date => value !== null);
+    const now = new Date();
+
+    await tx.orderRound.update({
+      where: { id: roundId },
+      data: {
+        status: next,
+        ...(started.length > 0
+          ? { startedAt: new Date(Math.min(...started.map((v) => v.getTime()))) }
+          : {}),
+        ...(ready.length > 0 && next !== OrderRoundStatus.PENDING
+          ? { readyAt: new Date(Math.max(...ready.map((v) => v.getTime()))) }
+          : {}),
+        ...(delivered.length > 0 && next === OrderRoundStatus.DELIVERED
+          ? {
+              deliveredAt: new Date(
+                Math.max(...delivered.map((v) => v.getTime())),
+              ),
+            }
+          : {}),
+        ...(next === OrderRoundStatus.CANCELLED ? { cancelledAt: now } : {}),
+      },
+    });
+
+    await tx.orderStatusHistory.create({
+      data: {
+        orderRoundId: roundId,
+        previousStatus: round.status,
+        newStatus: next,
+        changedById: userId,
+        reason: 'Actualizado por artículo',
+      },
+    });
+
+    return next;
+  }
+
+  /** Recalcula el estado de un ticket de estación a partir de sus artículos. */
+  private async recomputeTicketFromItems(
+    tx: Prisma.TransactionClient,
+    ticketId: string,
+    user: JwtUser,
+  ) {
+    const ticket = await tx.kitchenTicket.findUnique({
+      where: { id: ticketId },
+      select: {
+        id: true,
+        status: true,
+        startedAt: true,
+        readyAt: true,
+        deliveredAt: true,
+        cancelledAt: true,
+      },
+    });
+
+    if (!ticket) return null;
+
+    const items = await tx.kitchenTicketItem.findMany({
+      where: { ticketId },
+      select: {
+        status: true,
+        orderItem: {
+          select: {
+            kitchenStartedAt: true,
+            kitchenReadyAt: true,
+            kitchenDeliveredAt: true,
+          },
+        },
+      },
+    });
+    const active = items.filter(
+      (item) => item.status !== KitchenItemStatus.VOID,
+    );
+    let next: KitchenTicketStatus;
+
+    if (active.length === 0) {
+      next = KitchenTicketStatus.CANCELLED;
+    } else if (
+      active.every((item) => item.status === KitchenItemStatus.DELIVERED)
+    ) {
+      next = KitchenTicketStatus.DELIVERED;
+    } else if (
+      active.every((item) =>
+        ([
+          KitchenItemStatus.READY,
+          KitchenItemStatus.PICKED_UP,
+          KitchenItemStatus.DELIVERED,
+        ] as KitchenItemStatus[]).includes(item.status),
+      )
+    ) {
+      next = KitchenTicketStatus.READY;
+    } else if (
+      active.some((item) =>
+        ([
+          KitchenItemStatus.PREPARING,
+          KitchenItemStatus.READY,
+          KitchenItemStatus.PICKED_UP,
+          KitchenItemStatus.DELIVERED,
+        ] as KitchenItemStatus[]).includes(item.status),
+      )
+    ) {
+      next = KitchenTicketStatus.PREPARING;
+    } else {
+      next = KitchenTicketStatus.PENDING;
+    }
+
+    const now = new Date();
+    const started = items
+      .map((item) => item.orderItem.kitchenStartedAt)
+      .filter((value): value is Date => value !== null);
+    const ready = items
+      .map((item) => item.orderItem.kitchenReadyAt)
+      .filter((value): value is Date => value !== null);
+    const delivered = items
+      .map((item) => item.orderItem.kitchenDeliveredAt)
+      .filter((value): value is Date => value !== null);
+
+    if (ticket.status === next) {
+      await tx.kitchenTicket.update({
+        where: { id: ticketId },
+        data: {
+          ...(started.length > 0
+            ? {
+                startedAt: new Date(
+                  Math.min(...started.map((v) => v.getTime())),
+                ),
+              }
+            : {}),
+          ...(ready.length > 0 && next !== KitchenTicketStatus.PENDING
+            ? { readyAt: new Date(Math.max(...ready.map((v) => v.getTime()))) }
+            : {}),
+          ...(delivered.length > 0 && next === KitchenTicketStatus.DELIVERED
+            ? {
+                deliveredAt: new Date(
+                  Math.max(...delivered.map((v) => v.getTime())),
+                ),
+              }
+            : {}),
+        },
+      });
+      return next;
+    }
+
+    await tx.kitchenTicket.update({
+      where: { id: ticketId },
+      data: {
+        status: next,
+        ...(next === KitchenTicketStatus.PREPARING && !ticket.startedAt
+          ? { startedAt: now }
+          : {}),
+        ...(next === KitchenTicketStatus.READY ? { readyAt: now } : {}),
+        ...(next === KitchenTicketStatus.DELIVERED ? { deliveredAt: now } : {}),
+        ...(next === KitchenTicketStatus.CANCELLED
+          ? { cancelledAt: now }
+          : {}),
+      },
+    });
+
+    await tx.kitchenTicketHistory.create({
+      data: {
+        ticketId,
+        previousStatus: ticket.status,
+        newStatus: next,
+        changedById: user.sub,
+        changedByName: user.email ?? user.sub,
+        reason: 'Actualizado por artículo',
+      },
+    });
+
+    return next;
+  }
+
   /** Modo efectivo de la sucursal (para POS y cocina). */
   async kitchenMode(user: JwtUser, branchId: string | null) {
-    if (!user.organizationId) return { mode: KitchenMode.GENERAL };
+    if (!user.organizationId) {
+      return {
+        mode: KitchenMode.GENERAL,
+        deliveryPolicy: KitchenDeliveryPolicy.TOGETHER,
+      };
+    }
 
     const effectiveBranchId = branchId ?? user.branchId ?? null;
 
-    if (!effectiveBranchId) return { mode: KitchenMode.GENERAL };
+    if (!effectiveBranchId) {
+      return {
+        mode: KitchenMode.GENERAL,
+        deliveryPolicy: KitchenDeliveryPolicy.TOGETHER,
+      };
+    }
 
     const branch = await this.prisma.branch.findFirst({
       where: { id: effectiveBranchId, organizationId: user.organizationId },
-      select: { kitchenMode: true },
+      select: { kitchenMode: true, kitchenDeliveryPolicy: true },
     });
 
-    return { mode: branch?.kitchenMode ?? KitchenMode.GENERAL };
+    return {
+      mode: branch?.kitchenMode ?? KitchenMode.GENERAL,
+      deliveryPolicy:
+        branch?.kitchenDeliveryPolicy ?? KitchenDeliveryPolicy.TOGETHER,
+    };
   }
 
   /** Cursos activos de la sucursal (modo Avanzado). */
@@ -2874,6 +3978,14 @@ export class OrdersService {
         },
       });
 
+      await this.mirrorTicketStatusToItems(
+        tx,
+        ticket.items.map((item) => item.orderItemId),
+        ticket.orderRoundId,
+        dto.status,
+        dto.reason,
+      );
+
       await tx.kitchenTicketHistory.create({
         data: {
           ticketId,
@@ -2903,12 +4015,11 @@ export class OrdersService {
           ticket.orderRoundId,
           {
             orderItemIds: ticket.items.map((item) => item.orderItemId),
-            dedupeScope: `ticket:${ticketId}`,
           },
         );
       }
 
-      const roundStatus = await this.syncRoundFromTickets(
+      const roundStatus = await this.syncRoundFromItems(
         tx,
         ticket.orderRoundId,
         user.sub,
@@ -3010,7 +4121,7 @@ export class OrdersService {
 
     const claimed = await tx.order.updateMany({
       where: { id: orderId, status: OrderStatus.OPEN },
-      data: { status: OrderStatus.CLOSED },
+      data: { status: OrderStatus.CLOSED, closedAt: new Date() },
     });
 
     if (claimed.count === 0) return false;
@@ -3291,7 +4402,20 @@ export class OrdersService {
         },
       });
 
-      await this.syncRoundFromTickets(tx, ticket.orderRoundId, user.sub);
+      await tx.orderItem.updateMany({
+        where: { id: { in: ticket.items.map((item) => item.orderItemId) } },
+        data: {
+          kitchenStatus: KitchenItemStatus.PENDING,
+          kitchenStartedAt: null,
+          kitchenReadyAt: null,
+          kitchenHeldAt: null,
+          kitchenReleasedAt: null,
+          kitchenDeliveredAt: null,
+          kitchenVoidReason: null,
+        },
+      });
+
+      await this.syncRoundFromItems(tx, ticket.orderRoundId, user.sub);
 
       return replica;
     });
@@ -3822,7 +4946,14 @@ export class OrdersService {
       distinctLines: itemIds.length,
     });
 
-    return { items: rows, selections, estimatedMinutes };
+    return {
+      items: rows.map((row, index) => ({
+        ...row,
+        prepMinutes: lineMinutes[index] ?? fallbackMinutes,
+      })),
+      selections,
+      estimatedMinutes,
+    };
   }
 
   /**
@@ -4192,9 +5323,10 @@ export class OrdersService {
   }
 
   /**
-   * Descuenta inventario de una ronda al empezar la preparación.
+   * Descuenta inventario de una ronda o de los artículos indicados al empezar
+   * la preparación.
    *
-   * Idempotente por `dedupeKey = round:{roundId}:{ingredientId}`. El stock
+   * Idempotente por `dedupeKey = item:{orderItemId}:{ingredientId}`. El stock
    * puede quedar negativo: la venta ya ocurrió y el plan pide advertencia, no
    * bloqueo (`plan.md` §13).
    */
@@ -4210,7 +5342,6 @@ export class OrdersService {
     roundId: string,
     options?: {
       orderItemIds?: string[];
-      dedupeScope?: string;
     },
   ): Promise<ConsumptionWarning[]> {
     const items = await tx.orderItem.findMany({
@@ -4255,18 +5386,28 @@ export class OrdersService {
       },
     });
 
-    const totals = new Map<string, Prisma.Decimal>();
+    const totals = new Map<
+      string,
+      { orderItemId: string; ingredientId: string; quantity: Prisma.Decimal }
+    >();
 
     for (const item of items) {
       const lineQuantity = new Prisma.Decimal(item.quantity);
 
       for (const consumption of consumptionForItem(item)) {
-        const current =
-          totals.get(consumption.ingredientId) ?? new Prisma.Decimal(0);
-        totals.set(
-          consumption.ingredientId,
-          current.plus(consumption.quantity.times(lineQuantity)),
-        );
+        const key = `${item.id}:${consumption.ingredientId}`;
+        const current = totals.get(key);
+        const quantity = consumption.quantity.times(lineQuantity);
+
+        if (current) {
+          current.quantity = current.quantity.plus(quantity);
+        } else {
+          totals.set(key, {
+            orderItemId: item.id,
+            ingredientId: consumption.ingredientId,
+            quantity,
+          });
+        }
       }
     }
 
@@ -4275,12 +5416,18 @@ export class OrdersService {
       ? `Consumo pedido · mesa ${order.tableNumber}`
       : 'Consumo pedido · para llevar';
 
-    for (const [ingredientId, quantity] of totals) {
+    for (const {
+      orderItemId,
+      ingredientId,
+      quantity,
+    } of totals.values()) {
       if (quantity.lte(0)) {
         continue;
       }
 
-      const dedupeKey = `${options?.dedupeScope ?? `round:${roundId}`}:${ingredientId}`;
+      // La deduplicación es por artículo: empezar una línea dos veces (o
+      // empezar la ronda después de un artículo) nunca descuenta doble.
+      const dedupeKey = `item:${orderItemId}:${ingredientId}`;
 
       const already = await tx.inventoryMovement.findUnique({
         where: { dedupeKey },
