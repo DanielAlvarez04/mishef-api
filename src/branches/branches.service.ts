@@ -5,6 +5,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { TablePickerView } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { isEmptyPatch } from '../common/patch';
@@ -53,6 +54,7 @@ export class BranchesService {
       phone: branch.phone,
       isActive: branch.isActive,
       defaultTipPercent: branch.defaultTipPercent,
+      tablePickerView: branch.tablePickerView,
       userCount: branch._count.memberships,
       createdAt: branch.createdAt,
     }));
@@ -117,6 +119,7 @@ export class BranchesService {
       phone?: string | null;
       isActive?: boolean;
       defaultTipPercent?: number;
+      tablePickerView?: TablePickerView;
     } = {};
 
     if (dto.name !== undefined) {
@@ -157,6 +160,13 @@ export class BranchesService {
       dto.defaultTipPercent !== branch.defaultTipPercent
     ) {
       data.defaultTipPercent = dto.defaultTipPercent;
+    }
+
+    if (
+      dto.tablePickerView !== undefined &&
+      dto.tablePickerView !== branch.tablePickerView
+    ) {
+      data.tablePickerView = dto.tablePickerView;
     }
 
     if (isEmptyPatch(data)) {
@@ -254,6 +264,7 @@ export class BranchesService {
     phone: string | null;
     isActive: boolean;
     defaultTipPercent: number;
+    tablePickerView: TablePickerView;
     createdAt: Date;
   }) {
     return {
@@ -263,6 +274,7 @@ export class BranchesService {
       phone: branch.phone,
       isActive: branch.isActive,
       defaultTipPercent: branch.defaultTipPercent,
+      tablePickerView: branch.tablePickerView,
       createdAt: branch.createdAt,
     };
   }

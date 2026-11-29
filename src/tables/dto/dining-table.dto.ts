@@ -1,5 +1,7 @@
+import { DiningTableShape } from '@prisma/client';
 import {
   IsBoolean,
+  IsEnum,
   IsInt,
   IsOptional,
   IsString,
@@ -9,6 +11,9 @@ import {
   MinLength,
 } from 'class-validator';
 
+/** Límites del lienzo lógico del salón (1000 × 625). */
+export const SALON_CANVAS = { width: 1000, height: 625 } as const;
+
 export class CreateDiningTableDto {
   /** Número o nombre corto de la mesa: «4», «Terraza 2». */
   @IsString()
@@ -16,11 +21,14 @@ export class CreateDiningTableDto {
   @MaxLength(20)
   number!: string;
 
-  /** Zona del salón: «Salón», «Terraza», «Barra». */
+  /** Zona del salón. `null` = sin zona. */
   @IsOptional()
   @IsString()
-  @MaxLength(40)
-  zone?: string | null;
+  zoneId?: string | null;
+
+  @IsOptional()
+  @IsEnum(DiningTableShape)
+  shape?: DiningTableShape;
 
   @IsOptional()
   @IsInt()
@@ -33,6 +41,30 @@ export class CreateDiningTableDto {
   @Min(0)
   @Max(999)
   sortOrder?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(SALON_CANVAS.width)
+  posX?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(SALON_CANVAS.height)
+  posY?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(40)
+  @Max(600)
+  width?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(40)
+  @Max(400)
+  height?: number;
 }
 
 export class UpdateDiningTableDto {
@@ -44,8 +76,11 @@ export class UpdateDiningTableDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(40)
-  zone?: string | null;
+  zoneId?: string | null;
+
+  @IsOptional()
+  @IsEnum(DiningTableShape)
+  shape?: DiningTableShape;
 
   @IsOptional()
   @IsInt()
@@ -58,6 +93,30 @@ export class UpdateDiningTableDto {
   @Min(0)
   @Max(999)
   sortOrder?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(SALON_CANVAS.width)
+  posX?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(SALON_CANVAS.height)
+  posY?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(40)
+  @Max(600)
+  width?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(40)
+  @Max(400)
+  height?: number;
 
   @IsOptional()
   @IsBoolean()

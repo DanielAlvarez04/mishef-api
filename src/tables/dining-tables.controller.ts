@@ -21,6 +21,12 @@ import {
   CreateDiningTableDto,
   UpdateDiningTableDto,
 } from './dto/dining-table.dto';
+import {
+  CreateDiningZoneDto,
+  ReorderDiningZonesDto,
+  UpdateDiningLayoutDto,
+  UpdateDiningZoneDto,
+} from './dto/dining-zone.dto';
 import { DiningTablesService } from './dining-tables.service';
 
 @ApiTags('tables')
@@ -38,6 +44,72 @@ export class DiningTablesController {
     @CurrentBranch() branchId: string | null,
   ) {
     return this.tables.list(user.organizationId, branchId);
+  }
+
+  @ApiOperation({ summary: 'Zonas del salón de la sucursal' })
+  @RequirePermissions('orders:draft')
+  @Get('zones')
+  listZones(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+  ) {
+    return this.tables.listZones(user.organizationId, branchId);
+  }
+
+  @ApiOperation({ summary: 'Crear una zona del salón' })
+  @RequirePermissions('organization:manage')
+  @Post('zones')
+  createZone(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: CreateDiningZoneDto,
+  ) {
+    return this.tables.createZone(user.organizationId, branchId, dto);
+  }
+
+  @ApiOperation({ summary: 'Reordenar las zonas del salón' })
+  @RequirePermissions('organization:manage')
+  @Patch('zones/reorder')
+  reorderZones(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: ReorderDiningZonesDto,
+  ) {
+    return this.tables.reorderZones(user.organizationId, branchId, dto);
+  }
+
+  @ApiOperation({ summary: 'Editar una zona del salón' })
+  @RequirePermissions('organization:manage')
+  @Patch('zones/:id')
+  updateZone(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+    @Body() dto: UpdateDiningZoneDto,
+  ) {
+    return this.tables.updateZone(user.organizationId, branchId, id, dto);
+  }
+
+  @ApiOperation({ summary: 'Eliminar una zona sin mesas' })
+  @RequirePermissions('organization:manage')
+  @Delete('zones/:id')
+  removeZone(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+  ) {
+    return this.tables.removeZone(user.organizationId, branchId, id);
+  }
+
+  @ApiOperation({ summary: 'Guardar la posición de las mesas en el salón' })
+  @RequirePermissions('organization:manage')
+  @Patch('layout')
+  saveLayout(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: UpdateDiningLayoutDto,
+  ) {
+    return this.tables.saveLayout(user.organizationId, branchId, dto);
   }
 
   @ApiOperation({ summary: 'Crear una mesa' })

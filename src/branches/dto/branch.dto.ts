@@ -1,5 +1,7 @@
+import { TablePickerView } from '@prisma/client';
 import {
   IsBoolean,
+  IsEnum,
   IsInt,
   IsOptional,
   IsString,
@@ -55,6 +57,11 @@ export class UpdateBranchDto {
   @Min(0)
   @Max(100)
   defaultTipPercent?: number;
+
+  /** Vista que abre el selector de mesas en el POS. */
+  @IsOptional()
+  @IsEnum(TablePickerView)
+  tablePickerView?: TablePickerView;
 
   @IsOptional()
   @IsBoolean()

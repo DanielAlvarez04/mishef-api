@@ -60,6 +60,21 @@ enum KitchenDeliveryPolicy {
   TOGETHER
 }
 
+/// Vista que abre el selector de mesas del POS.
+enum TablePickerView {
+  /// Plano del salón con las mesas acomodadas.
+  SALON
+  /// Cuadrícula de tarjetas agrupadas por zona.
+  CARDS
+}
+
+/// Forma con la que se dibuja una mesa en el plano del salón.
+enum DiningTableShape {
+  ROUND
+  SQUARE
+  BAR
+}
+
 enum KitchenPositionLevel {
   MANAGEMENT
   CHEF_DE_PARTIE
@@ -268,6 +283,7 @@ model Organization {
   storageBytes        BigInt      @default(0)
   slugAliases         SlugAlias[]
   diningTables        DiningTable[]
+  diningZones         DiningZone[]
   taxRate             Decimal     @default(0.16) @db.Decimal(5, 4) // IVA por defecto del negocio (0.16 = 16 %)
   /// Código ISO 4217 de la moneda del negocio (ver `src/common/currency.ts`).
   currency            String      @default("MXN")
@@ -496,6 +512,8 @@ model Branch {
   kitchenMode          KitchenMode @default(GENERAL)
   /// Entrega por artículo o reteniendo hasta completar la ronda.
   kitchenDeliveryPolicy KitchenDeliveryPolicy @default(TOGETHER)
+  /// Vista del selector de mesas en el POS.
+  tablePickerView      TablePickerView     @default(SALON)
   /// Porcentaje de propina sugerido en el POS (0 = sin sugerencia).
   defaultTipPercent    Int         @default(0)
   /// Plantilla del ticket de la sucursal. `null` = plantilla por defecto.
@@ -528,6 +546,7 @@ model Branch {
   attendanceAdjustments AttendanceAdjustment[]
   kitchenStations       KitchenStation[]
   diningTables          DiningTable[]
+  diningZones           DiningZone[]
 
   @@unique([organizationId, name])
   @@index([organizationId, isActive])
@@ -1411,25 +1430,53 @@ model Order {
   @@index([organizationId, ticketUid])
 }
 
-/// Mesa física del salón. El número es único por sucursal.
-model DiningTable {
+/// Zona del salón (Salón, Terraza, Barra...). Agrupa mesas y define el
+/// lienzo donde se acomodan.
+model DiningZone {
   id             String   @id @default(cuid())
   organizationId String
   branchId       String
-  number         String
-  zone           String?
-  seats          Int      @default(4)
-  isActive       Boolean  @default(true)
+  name           String
   sortOrder      Int      @default(0)
+  isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch        @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  tables       DiningTable[]
+
+  @@unique([branchId, name])
+  @@index([organizationId, branchId, isActive])
+}
+
+/// Mesa física del salón. El número es único por sucursal.
+model DiningTable {
+  id             String            @id @default(cuid())
+  organizationId String
+  branchId       String
+  number         String
+  zoneId         String?
+  shape          DiningTableShape  @default(SQUARE)
+  /// Posición y tamaño en el lienzo lógico de 1000 × 625.
+  posX           Int               @default(60)
+  posY           Int               @default(60)
+  width          Int               @default(120)
+  height         Int               @default(120)
+  seats          Int               @default(4)
+  isActive       Boolean           @default(true)
+  sortOrder      Int               @default(0)
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   branch       Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  zone         DiningZone?  @relation(fields: [zoneId], references: [id], onDelete: SetNull)
   orders       OrderTable[]
 
   @@unique([branchId, number])
   @@index([organizationId, branchId, isActive])
+  @@index([zoneId])
 }
 
 /// Mesas asignadas a una cuenta. Una cuenta puede ocupar varias mesas juntas.
