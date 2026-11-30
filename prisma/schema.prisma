@@ -72,7 +72,16 @@ enum TablePickerView {
 enum DiningTableShape {
   ROUND
   SQUARE
+  RECT
   BAR
+}
+
+/// Estado de una reserva de mesa.
+enum TableReservationStatus {
+  PENDING
+  SEATED
+  CANCELLED
+  NO_SHOW
 }
 
 enum KitchenPositionLevel {
@@ -284,6 +293,7 @@ model Organization {
   slugAliases         SlugAlias[]
   diningTables        DiningTable[]
   diningZones         DiningZone[]
+  tableReservations   TableReservation[]
   taxRate             Decimal     @default(0.16) @db.Decimal(5, 4) // IVA por defecto del negocio (0.16 = 16 %)
   /// Código ISO 4217 de la moneda del negocio (ver `src/common/currency.ts`).
   currency            String      @default("MXN")
@@ -547,6 +557,7 @@ model Branch {
   kitchenStations       KitchenStation[]
   diningTables          DiningTable[]
   diningZones           DiningZone[]
+  tableReservations     TableReservation[]
 
   @@unique([organizationId, name])
   @@index([organizationId, isActive])
@@ -1437,6 +1448,9 @@ model DiningZone {
   organizationId String
   branchId       String
   name           String
+  /// Lienzo lógico de la zona. Por defecto 5:3 (1000 × 600).
+  canvasWidth    Int      @default(1000)
+  canvasHeight   Int      @default(600)
   sortOrder      Int      @default(0)
   isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
@@ -1458,11 +1472,13 @@ model DiningTable {
   number         String
   zoneId         String?
   shape          DiningTableShape  @default(SQUARE)
-  /// Posición y tamaño en el lienzo lógico de 1000 × 625.
-  posX           Int               @default(60)
-  posY           Int               @default(60)
-  width          Int               @default(120)
-  height         Int               @default(120)
+  /// Posición y tamaño en el lienzo lógico de la zona.
+  posX           Int               @default(40)
+  posY           Int               @default(40)
+  width          Int               @default(64)
+  height         Int               @default(64)
+  /// Orientación de la mesa: 0, 90, 180 o 270 grados.
+  rotation       Int               @default(0)
   seats          Int               @default(4)
   isActive       Boolean           @default(true)
   sortOrder      Int               @default(0)
@@ -1473,10 +1489,33 @@ model DiningTable {
   branch       Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
   zone         DiningZone?  @relation(fields: [zoneId], references: [id], onDelete: SetNull)
   orders       OrderTable[]
+  reservations TableReservation[]
 
   @@unique([branchId, number])
   @@index([organizationId, branchId, isActive])
   @@index([zoneId])
+}
+
+/// Reserva de una mesa. La vista de salón muestra la próxima reserva activa.
+model TableReservation {
+  id             String                 @id @default(cuid())
+  organizationId String
+  branchId       String
+  tableId        String
+  customerName   String
+  partySize      Int                    @default(2)
+  reservedFor    DateTime
+  notes          String?
+  status         TableReservationStatus @default(PENDING)
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  table        DiningTable  @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@index([tableId, status, reservedFor])
+  @@index([organizationId, branchId, reservedFor])
 }
 
 /// Mesas asignadas a una cuenta. Una cuenta puede ocupar varias mesas juntas.

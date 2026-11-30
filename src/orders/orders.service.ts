@@ -875,11 +875,11 @@ export class OrdersService {
     const [target, source] = await Promise.all([
       this.prisma.order.findFirst({
         where: { id: targetOrderId, organizationId: user.organizationId },
-        include: { tables: true, splits: true },
+        include: { tables: true },
       }),
       this.prisma.order.findFirst({
         where: { id: sourceOrderId, organizationId: user.organizationId },
-        include: { tables: true, splits: true },
+        include: { tables: true },
       }),
     ]);
 
@@ -896,12 +896,6 @@ export class OrdersService {
 
     if (target.branchId !== source.branchId) {
       throw new BadRequestException('Las cuentas son de sucursales distintas');
-    }
-
-    if (target.splits.length > 0 || source.splits.length > 0) {
-      throw new BadRequestException(
-        'Una de las cuentas ya está dividida; cancela la división antes de juntarlas',
-      );
     }
 
     const payments = await this.prisma.payment.count({
@@ -948,6 +942,17 @@ export class OrdersService {
           skipDuplicates: true,
         });
       }
+
+      // Una división sin pagos es solo una propuesta de reparto: al juntar
+      // las cuentas se cancela y se crea una nueva división con las cuentas
+      // originales. Si hubiera pagos, la comprobación anterior ya bloqueó.
+      await tx.orderSplit.updateMany({
+        where: {
+          orderId: { in: [targetOrderId, sourceOrderId] },
+          status: { not: SplitStatus.CANCELLED },
+        },
+        data: { status: SplitStatus.CANCELLED },
+      });
 
       await this.recalculateTotals(tx, targetOrderId);
       await this.recalculateTotals(tx, sourceOrderId);

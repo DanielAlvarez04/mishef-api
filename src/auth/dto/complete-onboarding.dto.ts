@@ -1,4 +1,28 @@
-import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  ArrayMaxSize,
+  IsArray,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+  MinLength,
+  ValidateNested,
+} from 'class-validator';
+
+export class OnboardingZoneDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(40)
+  name!: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  tables!: number;
+}
 
 export class CompleteOnboardingDto {
   /**
@@ -17,4 +41,12 @@ export class CompleteOnboardingDto {
   @MinLength(2)
   @MaxLength(80)
   branchName?: string;
+
+  /** Zonas o pisos del salón con la cantidad de mesas de cada uno. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => OnboardingZoneDto)
+  zones?: OnboardingZoneDto[];
 }

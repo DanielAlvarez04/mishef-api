@@ -4,46 +4,40 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { DiningTableShape, OrderStatus } from '@prisma/client';
+import {
+  DiningTableShape,
+  OrderRoundStatus,
+  OrderStatus,
+  TableReservationStatus,
+} from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { isEmptyPatch } from '../common/patch';
 import {
   CreateDiningTableDto,
-  SALON_CANVAS,
+  SALON_DEFAULT_CANVAS,
+  SALON_MIN_TABLE,
   UpdateDiningTableDto,
 } from './dto/dining-table.dto';
 import {
   CreateDiningZoneDto,
+  CreateTableReservationDto,
   ReorderDiningZonesDto,
   UpdateDiningLayoutDto,
   UpdateDiningZoneDto,
 } from './dto/dining-zone.dto';
 
-const tableInclude = {
-  zone: { select: { id: true, name: true } },
-  orders: {
-    where: { order: { status: OrderStatus.OPEN } },
-    orderBy: { createdAt: 'asc' as const },
-    select: {
-      isPrimary: true,
-      order: {
-        select: {
-          id: true,
-          status: true,
-          channel: true,
-          tableNumber: true,
-          customerName: true,
-          partySize: true,
-          total: true,
-          createdAt: true,
-        },
-      },
-    },
-  },
-};
+/** Estados de cocina que mantienen una mesa «en preparación». */
+const KITCHEN_ACTIVE_ROUNDS = [
+  OrderRoundStatus.FIRED,
+  OrderRoundStatus.PREPARING,
+  OrderRoundStatus.READY,
+];
 
-const MIN_SIZE = 40;
+const DEFAULT_CANVAS = {
+  width: SALON_DEFAULT_CANVAS.width,
+  height: SALON_DEFAULT_CANVAS.height,
+};
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(Math.max(value, min), max);
@@ -61,6 +55,59 @@ export class DiningTablesService {
     return branchId;
   }
 
+  /** Include que se evalúa por petición para que la reserva sea la próxima. */
+  private tableInclude() {
+    return {
+      zone: {
+        select: {
+          id: true,
+          name: true,
+          canvasWidth: true,
+          canvasHeight: true,
+        },
+      },
+      reservations: {
+        where: {
+          status: TableReservationStatus.PENDING,
+          reservedFor: { gte: new Date(Date.now() - 15 * 60 * 1000) },
+        },
+        orderBy: { reservedFor: 'asc' as const },
+        take: 1,
+        select: {
+          id: true,
+          customerName: true,
+          partySize: true,
+          reservedFor: true,
+          notes: true,
+          status: true,
+        },
+      },
+      orders: {
+        where: { order: { status: OrderStatus.OPEN } },
+        orderBy: { createdAt: 'asc' as const },
+        select: {
+          isPrimary: true,
+          order: {
+            select: {
+              id: true,
+              status: true,
+              channel: true,
+              tableNumber: true,
+              customerName: true,
+              partySize: true,
+              total: true,
+              createdAt: true,
+              rounds: {
+                where: { status: { in: KITCHEN_ACTIVE_ROUNDS } },
+                select: { id: true },
+              },
+            },
+          },
+        },
+      },
+    };
+  }
+
   async list(organizationId: string | null, branchId: string | null) {
     if (!organizationId || !branchId) return [];
 
@@ -71,7 +118,7 @@ export class DiningTablesService {
         { sortOrder: 'asc' },
         { number: 'asc' },
       ],
-      include: tableInclude,
+      include: this.tableInclude(),
     });
 
     return tables.map((table) => this.serialize(table));
@@ -90,6 +137,8 @@ export class DiningTablesService {
       id: zone.id,
       name: zone.name,
       sortOrder: zone.sortOrder,
+      canvasWidth: zone.canvasWidth,
+      canvasHeight: zone.canvasHeight,
       isActive: zone.isActive,
       tableCount: zone._count.tables,
     }));
@@ -127,6 +176,8 @@ export class DiningTablesService {
         branchId: scopedBranchId,
         name,
         sortOrder: dto.sortOrder ?? (last._max.sortOrder ?? -1) + 1,
+        canvasWidth: dto.canvasWidth ?? DEFAULT_CANVAS.width,
+        canvasHeight: dto.canvasHeight ?? DEFAULT_CANVAS.height,
       },
     });
   }
@@ -151,6 +202,8 @@ export class DiningTablesService {
     const data: {
       name?: string;
       sortOrder?: number;
+      canvasWidth?: number;
+      canvasHeight?: number;
       isActive?: boolean;
     } = {};
 
@@ -180,13 +233,95 @@ export class DiningTablesService {
       data.sortOrder = dto.sortOrder;
     }
 
+    if (dto.canvasWidth !== undefined && dto.canvasWidth !== zone.canvasWidth) {
+      data.canvasWidth = dto.canvasWidth;
+    }
+
+    if (
+      dto.canvasHeight !== undefined &&
+      dto.canvasHeight !== zone.canvasHeight
+    ) {
+      data.canvasHeight = dto.canvasHeight;
+    }
+
     if (dto.isActive !== undefined && dto.isActive !== zone.isActive) {
       data.isActive = dto.isActive;
     }
 
     if (isEmptyPatch(data)) return zone;
 
-    return this.prisma.diningZone.update({ where: { id }, data });
+    const width = data.canvasWidth ?? zone.canvasWidth;
+    const height = data.canvasHeight ?? zone.canvasHeight;
+    const canvasChanged =
+      data.canvasWidth !== undefined || data.canvasHeight !== undefined;
+
+    if (!canvasChanged) {
+      return this.prisma.diningZone.update({ where: { id }, data });
+    }
+
+    const tables = await this.prisma.diningTable.findMany({
+      where: { zoneId: id },
+      select: {
+        id: true,
+        shape: true,
+        width: true,
+        height: true,
+        posX: true,
+        posY: true,
+      },
+    });
+
+    const updates = tables.flatMap((table) => {
+      const dimensions = this.fitDimensions(
+        table.shape,
+        table.width,
+        table.height,
+        { width, height },
+      );
+      const position = this.clampPosition(
+        table.posX,
+        table.posY,
+        dimensions.width,
+        dimensions.height,
+        { width, height },
+      );
+
+      if (
+        dimensions.width === table.width &&
+        dimensions.height === table.height &&
+        position.posX === table.posX &&
+        position.posY === table.posY
+      ) {
+        return [];
+      }
+
+      return [
+        {
+          id: table.id,
+          width: dimensions.width,
+          height: dimensions.height,
+          ...position,
+        },
+      ];
+    });
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.diningZone.update({ where: { id }, data });
+
+      for (const update of updates) {
+        await tx.diningTable.update({
+          where: { id: update.id },
+          data: {
+            width: update.width,
+            height: update.height,
+            posX: update.posX,
+            posY: update.posY,
+          },
+        });
+      }
+
+      return updated;
+    });
   }
 
   async reorderZones(
@@ -282,35 +417,48 @@ export class DiningTablesService {
       throw new ConflictException('Ya existe una mesa con ese número');
     }
 
-    const zoneId = await this.resolveZone(
+    const zone = await this.resolveZone(
       organizationId,
       scopedBranchId,
       dto.zoneId,
     );
+    const canvas = zone
+      ? { width: zone.canvasWidth, height: zone.canvasHeight }
+      : DEFAULT_CANVAS;
 
     const shape = dto.shape ?? DiningTableShape.SQUARE;
-    const dimensions = this.dimensionsFor(shape, dto.width, dto.height);
+    const base = this.dimensionsFor(shape, dto.width, dto.height);
+    const dimensions = this.fitDimensions(
+      shape,
+      base.width,
+      base.height,
+      canvas,
+    );
     const position = this.clampPosition(
-      dto.posX ?? 60,
-      dto.posY ?? 60,
+      dto.posX ?? 40,
+      dto.posY ?? 40,
       dimensions.width,
       dimensions.height,
+      canvas,
     );
 
-    return this.prisma.diningTable.create({
+    const created = await this.prisma.diningTable.create({
       data: {
         organizationId,
         branchId: scopedBranchId,
         number,
-        zoneId,
+        zoneId: zone?.id ?? null,
         shape,
         ...dimensions,
         ...position,
         seats: dto.seats ?? 4,
+        rotation: dto.rotation ?? 0,
         sortOrder: dto.sortOrder ?? 0,
       },
-      include: tableInclude,
+      include: this.tableInclude(),
     });
+
+    return this.serialize(created);
   }
 
   async update(
@@ -326,6 +474,11 @@ export class DiningTablesService {
     const scopedBranchId = this.requireBranch(branchId);
     const table = await this.prisma.diningTable.findFirst({
       where: { id, organizationId, branchId: scopedBranchId },
+      include: {
+        zone: {
+          select: { id: true, canvasWidth: true, canvasHeight: true },
+        },
+      },
     });
 
     if (!table) throw new NotFoundException('Mesa no encontrada');
@@ -351,18 +504,26 @@ export class DiningTablesService {
       data.number = number;
     }
 
+    let zone = table.zone;
+
     if (dto.zoneId !== undefined) {
-      const zoneId = await this.resolveZone(
+      zone = await this.resolveZone(
         organizationId,
         scopedBranchId,
         dto.zoneId,
       );
 
-      if (zoneId !== table.zoneId) data.zoneId = zoneId;
+      if ((zone?.id ?? null) !== table.zoneId) {
+        data.zoneId = zone?.id ?? null;
+      }
     }
 
     if (dto.seats !== undefined && dto.seats !== table.seats) {
       data.seats = dto.seats;
+    }
+
+    if (dto.rotation !== undefined && dto.rotation !== table.rotation) {
+      data.rotation = dto.rotation;
     }
 
     if (dto.sortOrder !== undefined && dto.sortOrder !== table.sortOrder) {
@@ -373,8 +534,17 @@ export class DiningTablesService {
       data.isActive = dto.isActive;
     }
 
+    const canvas = zone
+      ? { width: zone.canvasWidth, height: zone.canvasHeight }
+      : DEFAULT_CANVAS;
     const shape = dto.shape ?? table.shape;
-    const dimensions = this.dimensionsForUpdate(table, shape, dto);
+    const base = this.dimensionsForUpdate(table, shape, dto);
+    const dimensions = this.fitDimensions(
+      shape,
+      base.width,
+      base.height,
+      canvas,
+    );
 
     if (shape !== table.shape) data.shape = shape;
     if (dimensions.width !== table.width) data.width = dimensions.width;
@@ -386,6 +556,7 @@ export class DiningTablesService {
         dto.posY ?? table.posY,
         dimensions.width,
         dimensions.height,
+        canvas,
       );
 
       if (position.posX !== table.posX) data.posX = position.posX;
@@ -394,12 +565,12 @@ export class DiningTablesService {
       dimensions.width !== table.width ||
       dimensions.height !== table.height
     ) {
-      // Al crecer, la mesa podría salirse del lienzo aunque no se haya movido.
       const position = this.clampPosition(
         table.posX,
         table.posY,
         dimensions.width,
         dimensions.height,
+        canvas,
       );
 
       if (position.posX !== table.posX) data.posX = position.posX;
@@ -407,17 +578,21 @@ export class DiningTablesService {
     }
 
     if (isEmptyPatch(data)) {
-      return this.prisma.diningTable.findUniqueOrThrow({
+      const current = await this.prisma.diningTable.findUniqueOrThrow({
         where: { id },
-        include: tableInclude,
+        include: this.tableInclude(),
       });
+
+      return this.serialize(current);
     }
 
-    return this.prisma.diningTable.update({
+    const updated = await this.prisma.diningTable.update({
       where: { id },
       data,
-      include: tableInclude,
+      include: this.tableInclude(),
     });
+
+    return this.serialize(updated);
   }
 
   /**
@@ -442,7 +617,16 @@ export class DiningTablesService {
         organizationId,
         branchId: scopedBranchId,
       },
-      select: { id: true, posX: true, posY: true, width: true, height: true },
+      select: {
+        id: true,
+        posX: true,
+        posY: true,
+        width: true,
+        height: true,
+        zone: {
+          select: { canvasWidth: true, canvasHeight: true },
+        },
+      },
     });
 
     if (tables.length !== ids.length) {
@@ -462,11 +646,18 @@ export class DiningTablesService {
       const table = byId.get(item.id);
       if (!table) continue;
 
+      const canvas = table.zone
+        ? {
+            width: table.zone.canvasWidth,
+            height: table.zone.canvasHeight,
+          }
+        : DEFAULT_CANVAS;
       const position = this.clampPosition(
         item.posX,
         item.posY,
         table.width,
         table.height,
+        canvas,
       );
 
       if (position.posX !== table.posX || position.posY !== table.posY) {
@@ -488,6 +679,74 @@ export class DiningTablesService {
     return { updated: updates.length };
   }
 
+  async createReservation(
+    organizationId: string | null,
+    branchId: string | null,
+    tableId: string,
+    dto: CreateTableReservationDto,
+  ) {
+    if (!organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const scopedBranchId = this.requireBranch(branchId);
+    const table = await this.prisma.diningTable.findFirst({
+      where: { id: tableId, organizationId, branchId: scopedBranchId },
+      select: { id: true },
+    });
+
+    if (!table) throw new NotFoundException('Mesa no encontrada');
+
+    const reservedFor = new Date(dto.reservedFor);
+
+    if (Number.isNaN(reservedFor.getTime())) {
+      throw new BadRequestException('La fecha de la reserva no es válida');
+    }
+
+    const customerName = dto.customerName.trim();
+
+    if (!customerName) {
+      throw new BadRequestException('Escribe el nombre de la reserva');
+    }
+
+    return this.prisma.tableReservation.create({
+      data: {
+        organizationId,
+        branchId: scopedBranchId,
+        tableId,
+        customerName,
+        partySize: dto.partySize ?? 2,
+        reservedFor,
+        notes: dto.notes?.trim() || null,
+      },
+    });
+  }
+
+  async cancelReservation(
+    organizationId: string | null,
+    branchId: string | null,
+    id: string,
+  ) {
+    if (!organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const scopedBranchId = this.requireBranch(branchId);
+    const reservation = await this.prisma.tableReservation.findFirst({
+      where: { id, organizationId, branchId: scopedBranchId },
+      select: { id: true },
+    });
+
+    if (!reservation) throw new NotFoundException('Reserva no encontrada');
+
+    await this.prisma.tableReservation.update({
+      where: { id },
+      data: { status: TableReservationStatus.CANCELLED },
+    });
+
+    return { ok: true };
+  }
+
   async remove(
     organizationId: string | null,
     branchId: string | null,
@@ -500,30 +759,51 @@ export class DiningTablesService {
     const scopedBranchId = this.requireBranch(branchId);
     const table = await this.prisma.diningTable.findFirst({
       where: { id, organizationId, branchId: scopedBranchId },
-      include: { _count: { select: { orders: true } } },
+      select: { id: true },
     });
 
     if (!table) throw new NotFoundException('Mesa no encontrada');
 
-    if (table._count.orders > 0) {
+    // Solo las cuentas abiertas bloquean el borrado. Las cuentas históricas
+    // conservan su tableNumber; sus vínculos OrderTable se eliminan para poder
+    // borrar la mesa sin perder el historial de la venta.
+    const openOrders = await this.prisma.orderTable.count({
+      where: {
+        tableId: id,
+        order: { status: OrderStatus.OPEN },
+      },
+    });
+
+    if (openOrders > 0) {
       throw new ConflictException(
-        'La mesa tiene cuentas asociadas; desactívala en lugar de eliminarla',
+        'La mesa tiene cuentas abiertas; ciérralas antes de eliminarla',
       );
     }
 
-    await this.prisma.diningTable.delete({ where: { id } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.orderTable.deleteMany({ where: { tableId: id } });
+      await tx.diningTable.delete({ where: { id } });
+    });
 
     return { ok: true };
   }
 
   private serialize(table: {
     orders: Array<{ order: unknown }>;
-    zone?: { id: string; name: string } | null;
+    reservations: Array<unknown>;
+    zone?: {
+      id: string;
+      name: string;
+      canvasWidth: number;
+      canvasHeight: number;
+    } | null;
   } & Record<string, unknown>) {
+    const { orders, reservations, ...rest } = table;
+
     return {
-      ...table,
-      activeOrders: table.orders.map((row) => row.order),
-      orders: undefined,
+      ...rest,
+      activeOrders: orders.map((row) => row.order),
+      reservation: reservations[0] ?? null,
     };
   }
 
@@ -531,12 +811,16 @@ export class DiningTablesService {
     organizationId: string,
     branchId: string,
     zoneId: string | null | undefined,
-  ): Promise<string | null> {
+  ): Promise<{
+    id: string;
+    canvasWidth: number;
+    canvasHeight: number;
+  } | null> {
     if (!zoneId) return null;
 
     const zone = await this.prisma.diningZone.findFirst({
       where: { id: zoneId, organizationId, branchId },
-      select: { id: true },
+      select: { id: true, canvasWidth: true, canvasHeight: true },
     });
 
     if (!zone) {
@@ -545,38 +829,7 @@ export class DiningTablesService {
       );
     }
 
-    return zone.id;
-  }
-
-  private dimensionsForUpdate(
-    table: { shape: DiningTableShape; width: number; height: number },
-    shape: DiningTableShape,
-    dto: { width?: number; height?: number },
-  ) {
-    if (shape === DiningTableShape.BAR) {
-      return {
-        width: clamp(
-          dto.width ?? (table.shape === shape ? table.width : 240),
-          MIN_SIZE,
-          600,
-        ),
-        height: clamp(
-          dto.height ?? (table.shape === shape ? table.height : 70),
-          MIN_SIZE,
-          400,
-        ),
-      };
-    }
-
-    const size = clamp(
-      dto.width ??
-        dto.height ??
-        (table.shape === shape ? table.width : 120),
-      MIN_SIZE,
-      600,
-    );
-
-    return { width: size, height: size };
+    return zone;
   }
 
   private dimensionsFor(
@@ -584,16 +837,63 @@ export class DiningTablesService {
     width?: number,
     height?: number,
   ) {
+    return this.baseDimensions(shape, width, height);
+  }
+
+  private dimensionsForUpdate(
+    table: { shape: DiningTableShape; width: number; height: number },
+    shape: DiningTableShape,
+    dto: { width?: number; height?: number },
+  ) {
+    const sameShape = table.shape === shape;
+
+    return this.baseDimensions(
+      shape,
+      dto.width ?? (sameShape ? table.width : undefined),
+      dto.height ?? (sameShape ? table.height : undefined),
+    );
+  }
+
+  private baseDimensions(
+    shape: DiningTableShape,
+    width?: number,
+    height?: number,
+  ) {
     if (shape === DiningTableShape.BAR) {
       return {
-        width: clamp(width ?? 240, MIN_SIZE, 600),
-        height: clamp(height ?? 70, MIN_SIZE, 400),
+        width: clamp(width ?? 180, SALON_MIN_TABLE, 600),
+        height: clamp(height ?? 60, SALON_MIN_TABLE, 400),
       };
     }
 
-    const size = clamp(width ?? height ?? 120, MIN_SIZE, 600);
+    if (shape === DiningTableShape.RECT) {
+      return {
+        width: clamp(width ?? 90, SALON_MIN_TABLE, 600),
+        height: clamp(height ?? 64, SALON_MIN_TABLE, 400),
+      };
+    }
+
+    const size = clamp(width ?? height ?? 64, SALON_MIN_TABLE, 600);
 
     return { width: size, height: size };
+  }
+
+  private fitDimensions(
+    shape: DiningTableShape,
+    width: number,
+    height: number,
+    canvas: { width: number; height: number },
+  ) {
+    if (shape === DiningTableShape.ROUND || shape === DiningTableShape.SQUARE) {
+      const size = Math.min(width, height, canvas.width, canvas.height);
+
+      return { width: size, height: size };
+    }
+
+    return {
+      width: Math.min(width, canvas.width),
+      height: Math.min(height, canvas.height),
+    };
   }
 
   private clampPosition(
@@ -601,10 +901,11 @@ export class DiningTablesService {
     posY: number,
     width: number,
     height: number,
+    canvas: { width: number; height: number },
   ) {
     return {
-      posX: clamp(posX, 0, Math.max(0, SALON_CANVAS.width - width)),
-      posY: clamp(posY, 0, Math.max(0, SALON_CANVAS.height - height)),
+      posX: clamp(posX, 0, Math.max(0, canvas.width - width)),
+      posY: clamp(posY, 0, Math.max(0, canvas.height - height)),
     };
   }
 }

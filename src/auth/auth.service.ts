@@ -12,7 +12,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { hash, verify } from 'argon2';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, Role, TwoFactorPurpose } from '@prisma/client';
+import { DiningTableShape, Prisma, Role, TwoFactorPurpose } from '@prisma/client';
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
@@ -1378,6 +1378,7 @@ export class AuthService {
     userId: string,
     rawSlug?: string,
     rawBranchName?: string,
+    rawZones?: Array<{ name: string; tables: number }>,
   ) {
     const [user, membership] = await Promise.all([
       this.prisma.user.findUnique({
@@ -1525,6 +1526,23 @@ export class AuthService {
         }
       }
 
+      if (organizationId && rawZones?.length) {
+        const branch = await tx.branch.findFirst({
+          where: { organizationId, isActive: true },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true },
+        });
+
+        if (branch) {
+          await this.createOnboardingSalon(
+            tx,
+            organizationId,
+            branch.id,
+            rawZones,
+          );
+        }
+      }
+
       await tx.user.update({
         where: { id: userId },
         data: { onboardedAt: user.onboardedAt ?? new Date() },
@@ -1532,6 +1550,109 @@ export class AuthService {
     });
 
     return { onboarded: true, slug: slug ?? organization?.slug ?? null };
+  }
+
+  /**
+   * Crea el salón inicial del onboarding.
+   *
+   * Solo actúa si la sucursal todavía no tiene mesas: repetir el asistente no
+   * duplica ni reemplaza una distribución existente.
+   */
+  private async createOnboardingSalon(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    branchId: string,
+    rawZones: Array<{ name: string; tables: number }>,
+  ) {
+    const existingTables = await tx.diningTable.count({ where: { branchId } });
+
+    if (existingTables > 0) return;
+
+    const seen = new Set<string>();
+    const zones = rawZones
+      .map((zone) => ({
+        name: zone.name.trim(),
+        tables: Math.min(Math.max(Math.round(zone.tables), 1), 100),
+      }))
+      .filter((zone) => {
+        if (!zone.name) return false;
+
+        const key = zone.name.toLowerCase();
+
+        if (seen.has(key)) return false;
+
+        seen.add(key);
+        return true;
+      })
+      .slice(0, 10);
+
+    if (zones.length === 0) return;
+
+    const existingZones = await tx.diningZone.findMany({
+      where: { branchId },
+      select: { id: true, name: true },
+    });
+    const zoneIds = new Map(
+      existingZones.map((zone) => [zone.name.toLowerCase(), zone.id]),
+    );
+
+    let tableNumber = 1;
+
+    for (const [zoneIndex, zone] of zones.entries()) {
+      const key = zone.name.toLowerCase();
+      let zoneId = zoneIds.get(key);
+
+      if (!zoneId) {
+        const created = await tx.diningZone.create({
+          data: {
+            organizationId,
+            branchId,
+            name: zone.name,
+            sortOrder: zoneIndex,
+            canvasWidth: 1000,
+            canvasHeight: 600,
+          },
+        });
+
+        zoneId = created.id;
+        zoneIds.set(key, zoneId);
+      }
+
+      const columns = Math.min(
+        10,
+        Math.max(4, Math.ceil(Math.sqrt(zone.tables * (1000 / 600)))),
+      );
+      const rows = Math.ceil(zone.tables / columns);
+      const cellWidth = 1000 / columns;
+      const cellHeight = 600 / rows;
+      const size = Math.max(
+        24,
+        Math.min(64, Math.floor(Math.min(cellWidth, cellHeight) * 0.45)),
+      );
+
+      for (let index = 0; index < zone.tables; index += 1) {
+        const column = index % columns;
+        const row = Math.floor(index / columns);
+
+        await tx.diningTable.create({
+          data: {
+            organizationId,
+            branchId,
+            zoneId,
+            number: String(tableNumber),
+            shape: DiningTableShape.SQUARE,
+            seats: 4,
+            width: size,
+            height: size,
+            posX: Math.round((column + 0.5) * cellWidth - size / 2),
+            posY: Math.round((row + 0.5) * cellHeight - size / 2),
+            sortOrder: index,
+          },
+        });
+
+        tableNumber += 1;
+      }
+    }
   }
 
   /** Primera dirección libre a partir del nombre del negocio. */

@@ -23,6 +23,7 @@ import {
 } from './dto/dining-table.dto';
 import {
   CreateDiningZoneDto,
+  CreateTableReservationDto,
   ReorderDiningZonesDto,
   UpdateDiningLayoutDto,
   UpdateDiningZoneDto,
@@ -121,6 +122,34 @@ export class DiningTablesController {
     @Body() dto: CreateDiningTableDto,
   ) {
     return this.tables.create(user.organizationId, branchId, dto);
+  }
+
+  @ApiOperation({ summary: 'Reservar una mesa' })
+  @RequirePermissions('organization:manage')
+  @Post(':id/reservations')
+  createReservation(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+    @Body() dto: CreateTableReservationDto,
+  ) {
+    return this.tables.createReservation(
+      user.organizationId,
+      branchId,
+      id,
+      dto,
+    );
+  }
+
+  @ApiOperation({ summary: 'Cancelar una reserva' })
+  @RequirePermissions('organization:manage')
+  @Delete('reservations/:id')
+  cancelReservation(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Param('id') id: string,
+  ) {
+    return this.tables.cancelReservation(user.organizationId, branchId, id);
   }
 
   @ApiOperation({ summary: 'Editar una mesa' })
