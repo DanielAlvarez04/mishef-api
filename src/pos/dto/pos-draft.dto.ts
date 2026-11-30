@@ -20,6 +20,12 @@ export class CreatePosDraftDto {
   @MaxLength(40)
   orderId?: string;
 
+  /** Grupo de mesas creado al juntar desde el pedido nuevo. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  groupId?: string;
+
   @IsOptional()
   @IsEnum(OrderChannel)
   channel?: OrderChannel;

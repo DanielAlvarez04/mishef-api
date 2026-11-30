@@ -9,6 +9,7 @@ import { ConfigService } from '@nestjs/config';
 import { PaymentMethod, PaymentStatus, Prisma } from '@prisma/client';
 
 import { PaymentsService, type PaymentActor } from '../payments/payments.service';
+import { PaymentBatchesService } from '../payments/payment-batches.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { MercadoPagoClient } from './mercadopago.client';
 import { MercadoPagoTokenService } from './mercadopago-token.service';
@@ -37,6 +38,7 @@ export class MercadoPagoLinkService {
     private readonly client: MercadoPagoClient,
     private readonly tokens: MercadoPagoTokenService,
     private readonly payments: PaymentsService,
+    private readonly batches: PaymentBatchesService,
     private readonly config: ConfigService,
   ) {}
 
@@ -202,6 +204,281 @@ export class MercadoPagoLinkService {
 
       throw new BadRequestException(
         `No se pudo crear el link de pago: ${message}`,
+      );
+    }
+  }
+
+  /**
+   * Crea un solo link de pago por el total del grupo.
+   */
+  async createGroupLink(
+    organizationId: string,
+    userId: string,
+    groupId: string,
+    dto: CreatePointChargeDto,
+  ) {
+    const group = await this.prisma.orderGroup.findFirst({
+      where: { id: groupId, organizationId },
+      include: {
+        tables: {
+          where: { leftAt: null },
+          include: { table: { select: { number: true } } },
+        },
+      },
+    });
+
+    if (!group) throw new NotFoundException('Grupo de mesas no encontrado');
+    if (group.status !== 'OPEN') {
+      throw new BadRequestException('El grupo de mesas ya está cerrado');
+    }
+
+    const created = await this.batches.create(
+      { sub: userId, organizationId },
+      groupId,
+      {
+        method: PaymentMethod.MERCADO_PAGO_LINK,
+        amount: dto.amount,
+        tipAmount: dto.tipAmount,
+        tipPercent: dto.tipPercent,
+        tipSource: dto.tipSource,
+        tipBaseAmount: dto.tipBaseAmount,
+        idempotencyKey: dto.idempotencyKey,
+        confirm: false,
+      },
+      { provider: true },
+    );
+
+    if (
+      created.providerCheckoutUrl ||
+      created.status !== PaymentStatus.PENDING
+    ) {
+      return created;
+    }
+
+    const [organization, accessToken] = await Promise.all([
+      this.prisma.organization.findUniqueOrThrow({
+        where: { id: organizationId },
+        select: { currency: true, name: true },
+      }),
+      this.tokens.getAccessToken(organizationId),
+    ]);
+
+    const total = Number(created.amount) + Number(created.tipAmount ?? 0);
+    const expiresAt = new Date(Date.now() + LINK_TTL_MS);
+    const webOrigin = (
+      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
+    ).replace(/\/$/, '');
+    const label = group.tables.length
+      ? `Mesas ${group.tables
+          .map((row) => row.table.number)
+          .join(' + ')}`
+      : `Grupo ${group.id.slice(-6)}`;
+
+    try {
+      const preference = await this.client.createPreference(
+        accessToken,
+        {
+          items: [
+            {
+              id: created.id,
+              title: `${organization.name} · ${label}`.slice(0, 120),
+              description: 'Consumo en Mishef',
+              quantity: 1,
+              currency_id: organization.currency,
+              unit_price: Number(total.toFixed(2)),
+            },
+          ],
+          external_reference: created.id,
+          statement_descriptor: 'MISHEF',
+          expires: true,
+          expiration_date_to: expiresAt.toISOString(),
+          back_urls: {
+            success: `${webOrigin}/pos`,
+            pending: `${webOrigin}/pos`,
+            failure: `${webOrigin}/pos`,
+          },
+          auto_return: 'approved',
+          metadata: {
+            organizationId,
+            groupId,
+            batchId: created.id,
+          },
+        },
+        created.id,
+      );
+
+      const checkoutUrl = this.client.isTestMode
+        ? preference.sandbox_init_point ?? preference.init_point
+        : preference.init_point;
+
+      if (!checkoutUrl) {
+        throw new BadRequestException(
+          'Mercado Pago no devolvió el link de pago',
+        );
+      }
+
+      return this.prisma.paymentBatch.update({
+        where: { id: created.id },
+        data: {
+          provider: PROVIDER,
+          providerPreferenceId: preference.id,
+          providerCheckoutUrl: checkoutUrl,
+          providerStatus: 'pending',
+          providerStatusDetail: 'link_created',
+          expiresAt,
+          providerData: toJson(preference),
+        },
+      });
+    } catch (error) {
+      const message = providerMessage(error);
+
+      if (isAmbiguousProviderError(error)) {
+        await this.prisma.paymentBatch.update({
+          where: { id: created.id },
+          data: {
+            provider: PROVIDER,
+            providerStatus: 'create_unknown',
+            providerStatusDetail: message.slice(0, 200),
+            expiresAt,
+          },
+        });
+
+        throw new ServiceUnavailableException(
+          'No sabemos si Mercado Pago creó el link. Vuelve a intentarlo con el mismo cobro: si ya existe, se reutiliza.',
+        );
+      }
+
+      await this.batches.cancel(organizationId, created.id, message);
+
+      throw new BadRequestException(
+        `No se pudo crear el link de pago: ${message}`,
+      );
+    }
+  }
+
+  /** Consulta MP y aplica el estado a un link de grupo. */
+  async syncGroupLink(organizationId: string, batchId: string) {
+    const batch = await this.prisma.paymentBatch.findFirst({
+      where: { id: batchId, organizationId },
+    });
+
+    if (!batch) throw new NotFoundException('Cobro conjunto no encontrado');
+    if (batch.provider !== PROVIDER) {
+      throw new BadRequestException('El pago no es de Mercado Pago');
+    }
+
+    const accessToken = await this.tokens.getAccessToken(organizationId);
+
+    if (batch.providerPaymentId) {
+      const providerPayment = await this.client.getPayment(
+        accessToken,
+        batch.providerPaymentId,
+      );
+      await this.reconcileGroupPayment(
+        organizationId,
+        batch.id,
+        providerPayment,
+      );
+    } else {
+      const search = await this.client.searchPayments(accessToken, batch.id);
+      const latest = search.results?.[0];
+
+      if (latest) {
+        await this.reconcileGroupPayment(
+          organizationId,
+          batch.id,
+          latest,
+        );
+      }
+    }
+
+    return this.prisma.paymentBatch.findUniqueOrThrow({
+      where: { id: batch.id },
+    });
+  }
+
+  async cancelGroupLink(organizationId: string, batchId: string) {
+    return this.batches.cancel(
+      organizationId,
+      batchId,
+      'Link de pago cancelado desde el POS',
+    );
+  }
+
+  /** Aplica el estado de un pago de Checkout Pro al batch del grupo. */
+  async reconcileGroupPayment(
+    organizationId: string,
+    batchId: string,
+    providerPayment: MpPayment,
+  ) {
+    const batch = await this.prisma.paymentBatch.findFirst({
+      where: { id: batchId, organizationId },
+    });
+
+    if (!batch) return;
+    if (batch.provider !== PROVIDER) return;
+
+    await this.prisma.paymentBatch.update({
+      where: { id: batch.id },
+      data: {
+        providerPaymentId: String(providerPayment.id),
+        providerStatus: providerPayment.status,
+        providerStatusDetail: providerPayment.status_detail ?? null,
+        providerData: toJson(providerPayment),
+      },
+    });
+
+    if (providerPayment.status === 'approved') {
+      await this.batches.confirmByProvider(organizationId, batch.id, {
+        paidAt: providerPayment.date_approved
+          ? new Date(providerPayment.date_approved)
+          : undefined,
+        providerStatus: providerPayment.status_detail ?? undefined,
+      });
+
+      const partial =
+        providerPayment.status_detail === 'partially_refunded' ||
+        (providerPayment.transaction_amount_refunded ?? 0) > 0;
+
+      if (
+        partial &&
+        batch.providerStatusDetail !== 'partially_refunded'
+      ) {
+        await this.prisma.auditLog.create({
+          data: {
+            organizationId,
+            userId: null,
+            action: 'payment_batch.partial_refund',
+            entity: 'PaymentBatch',
+            entityId: batch.id,
+            newValues: {
+              source: 'mercado_pago_link',
+              providerStatus: providerPayment.status,
+              providerStatusDetail: providerPayment.status_detail ?? null,
+              refundedAmount: providerPayment.transaction_amount_refunded ?? null,
+            },
+          },
+        });
+      }
+
+      return;
+    }
+
+    if (providerPayment.status === 'refunded' || providerPayment.status === 'charged_back') {
+      await this.batches.markRefunded(
+        batch.id,
+        providerPayment.status_detail ?? providerPayment.status,
+      );
+      return;
+    }
+
+    if (
+      ['rejected', 'cancelled'].includes(providerPayment.status)
+    ) {
+      await this.batches.cancel(
+        organizationId,
+        batch.id,
+        providerPayment.status_detail ?? providerPayment.status,
       );
     }
   }

@@ -144,6 +144,13 @@ export class OrdersController {
     return this.orders.mergeOrders(user, id, dto.sourceOrderId);
   }
 
+  @ApiOperation({ summary: 'Deshacer la última unión de cuentas de mesa' })
+  @RequirePermissions('orders:draft')
+  @Post(':id/unmerge')
+  unmerge(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.orders.unmergeOrders(user, id);
+  }
+
   @ApiOperation({
     summary: 'Cambiar el estado de una ronda (inicia consumo de inventario)',
   })

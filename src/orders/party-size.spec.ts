@@ -44,6 +44,7 @@ function build(guests = [guest('g1', 0)], partySize = guests.length) {
     {} as never,
     {} as never,
     {} as never,
+    {} as never,
   );
 
   (service as never as Record<string, jest.Mock>).getOrderRow = jest

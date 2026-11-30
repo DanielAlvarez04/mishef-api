@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import {
   DiningTableShape,
+  OrderGroupStatus,
   OrderRoundStatus,
   OrderStatus,
   TableReservationStatus,
@@ -99,6 +100,31 @@ export class DiningTablesService {
               createdAt: true,
               rounds: {
                 where: { status: { in: KITCHEN_ACTIVE_ROUNDS } },
+                select: { id: true },
+              },
+            },
+          },
+        },
+      },
+      groupTables: {
+        where: {
+          leftAt: null,
+          group: { status: OrderGroupStatus.OPEN },
+        },
+        select: {
+          group: {
+            select: {
+              id: true,
+              label: true,
+              status: true,
+              tables: {
+                where: { leftAt: null },
+                select: {
+                  table: { select: { id: true, number: true } },
+                },
+              },
+              orders: {
+                where: { status: OrderStatus.OPEN },
                 select: { id: true },
               },
             },
@@ -791,6 +817,7 @@ export class DiningTablesService {
   private serialize(table: {
     orders: Array<{ order: unknown }>;
     reservations: Array<unknown>;
+    groupTables?: Array<{ group: unknown }>;
     zone?: {
       id: string;
       name: string;
@@ -798,12 +825,13 @@ export class DiningTablesService {
       canvasHeight: number;
     } | null;
   } & Record<string, unknown>) {
-    const { orders, reservations, ...rest } = table;
+    const { orders, reservations, groupTables, ...rest } = table;
 
     return {
       ...rest,
       activeOrders: orders.map((row) => row.order),
       reservation: reservations[0] ?? null,
+      activeGroup: groupTables?.[0]?.group ?? null,
     };
   }
 

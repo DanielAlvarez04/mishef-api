@@ -20,6 +20,7 @@ function build(existing: Record<string, unknown> | null) {
     {} as never, // kitchen
     {} as never, // kitchen ticketing
     {} as never, // splits
+    {} as never, // groups
     {} as never, // tickets
   );
 

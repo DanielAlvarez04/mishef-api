@@ -18,6 +18,7 @@ import { RequirePermissions } from '../common/decorators/require-permissions.dec
 import { RolesGuard } from '../common/guards/roles.guard';
 import { rolesHavePermission } from '../common/permissions';
 import { PaymentsService } from './payments.service';
+import { PaymentBatchesService } from './payment-batches.service';
 import { RequireFeature } from '../features/require-feature.decorator';
 import {
   CreatePaymentDto,
@@ -27,13 +28,20 @@ import {
   RegisterTipDto,
   VoidPaymentDto,
 } from './dto/payments.dto';
+import {
+  CancelPaymentBatchDto,
+  CreateGroupPaymentDto,
+} from './dto/payment-batches.dto';
 
 @ApiTags('payments')
 @Controller()
 @RequireFeature('pos.payments')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class PaymentsController {
-  constructor(private readonly payments: PaymentsService) {}
+  constructor(
+    private readonly payments: PaymentsService,
+    private readonly batches: PaymentBatchesService,
+  ) {}
 
   @ApiOperation({ summary: 'Caja: listado de pagos con totales' })
   @RequirePermissions('reports:read')
@@ -155,6 +163,70 @@ export class PaymentsController {
     @Body() dto: RegisterTipDto,
   ) {
     return this.payments.registerTip(user.organizationId, user.sub, id, dto);
+  }
+
+  @ApiOperation({
+    summary: 'Cobrar todo junto el saldo de un grupo de mesas',
+  })
+  @RequirePermissions('payments:register')
+  @Post('order-groups/:id/payments')
+  registerGroupPayment(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: CreateGroupPaymentDto,
+  ) {
+    if (
+      dto.confirm !== false &&
+      !rolesHavePermission(user.roles, 'payments:confirm')
+    ) {
+      throw new ForbiddenException('No puedes confirmar pagos');
+    }
+
+    return this.batches.create(user, id, dto);
+  }
+
+  @ApiOperation({ summary: 'Detalle de un cobro conjunto' })
+  @RequirePermissions('reports:read')
+  @Get('payment-batches/:id')
+  getBatch(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.batches.get(user, id);
+  }
+
+  @ApiOperation({ summary: 'Confirmar un cobro conjunto pendiente' })
+  @RequirePermissions('payments:confirm')
+  @Post('payment-batches/:id/confirm')
+  confirmBatch(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.batches.confirm(user, id);
+  }
+
+  @ApiOperation({ summary: 'Cancelar un cobro conjunto pendiente' })
+  @RequirePermissions('payments:register')
+  @Post('payment-batches/:id/cancel')
+  cancelBatch(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: CancelPaymentBatchDto,
+  ) {
+    return this.batches.cancel(
+      user.organizationId,
+      id,
+      dto.reason?.trim() || 'Cancelado desde el POS',
+    );
+  }
+
+  @ApiOperation({ summary: 'Reembolsar un cobro conjunto confirmado' })
+  @RequirePermissions('payments:refund')
+  @Post('payment-batches/:id/refund')
+  refundBatch(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: CancelPaymentBatchDto,
+  ) {
+    return this.batches.refund(
+      id,
+      dto.reason?.trim() || 'Reembolso desde el POS',
+      user.organizationId,
+    );
   }
 }
 

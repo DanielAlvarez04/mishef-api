@@ -14,6 +14,8 @@ import {
   OptionEffectAction,
   OptionSelection,
   OrderChannel,
+  OrderGroupStatus,
+  OrderMergeStatus,
   OrderRoundStatus,
   OrderStatus,
   PaymentStatus,
@@ -47,6 +49,7 @@ import {
 } from './dto/orders.dto';
 import { OrdersEventsService } from './orders.events';
 import { OrderSplitsService } from './order-splits.service';
+import { OrderGroupsService } from './order-groups.service';
 import { TicketSequenceService } from '../tickets/ticket-sequence.service';
 import { TransitionKitchenTicketDto } from '../kitchen/dto/kitchen-ticket.dto';
 import type { JwtUser } from '../auth/auth.service';
@@ -203,6 +206,20 @@ const orderInclude: Prisma.OrderInclude = {
     where: { status: { not: SplitStatus.CANCELLED } },
     orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
   },
+  group: {
+    select: {
+      id: true,
+      label: true,
+      status: true,
+      tables: {
+        where: { leftAt: null },
+        select: {
+          tableId: true,
+          table: { select: { id: true, number: true } },
+        },
+      },
+    },
+  },
   user: { select: { id: true, name: true, username: true } },
   payments: {
     orderBy: { createdAt: 'asc' },
@@ -276,6 +293,7 @@ export class OrdersService {
     private readonly kitchen: KitchenService,
     private readonly kitchenTicketing: KitchenTicketingService,
     private readonly splits: OrderSplitsService,
+    private readonly groups: OrderGroupsService,
     private readonly tickets: TicketSequenceService,
   ) {}
 
@@ -327,9 +345,37 @@ export class OrdersService {
 
     const requestedTable = dto.tableNumber?.trim();
     const requestedTableIds = [...new Set(dto.tableIds ?? [])];
+    const requestedGroupId = dto.groupId?.trim() || null;
 
     if (requestedTableIds.length > 0 && !organizationId) {
       throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const requestedGroup = requestedGroupId
+      ? await this.prisma.orderGroup.findFirst({
+          where: {
+            id: requestedGroupId,
+            organizationId: organizationId ?? undefined,
+            branchId: scopedBranchId,
+          },
+          include: {
+            tables: { where: { leftAt: null }, select: { tableId: true } },
+          },
+        })
+      : null;
+
+    if (requestedGroupId && !requestedGroup) {
+      throw new NotFoundException('Grupo de mesas no encontrado');
+    }
+
+    if (requestedGroup && requestedGroup.status !== OrderGroupStatus.OPEN) {
+      throw new BadRequestException('El grupo de mesas ya está cerrado');
+    }
+
+    if (requestedGroupId && requestedTableIds.length !== 1) {
+      throw new BadRequestException(
+        'Abre la cuenta de una mesa del grupo a la vez',
+      );
     }
 
     const requestedTables =
@@ -354,6 +400,16 @@ export class OrdersService {
       );
     }
 
+    if (
+      requestedGroup &&
+      requestedTables[0] &&
+      !requestedGroup.tables.some(
+        (row) => row.tableId === requestedTables[0].id,
+      )
+    ) {
+      throw new BadRequestException('La mesa no pertenece al grupo');
+    }
+
     if (requestedTables.length > 0) {
       if (requestedChannel !== OrderChannel.DINE_IN) {
         throw new BadRequestException(
@@ -361,9 +417,15 @@ export class OrdersService {
         );
       }
 
+      // Con grupo, las demás mesas ya están ocupadas por el grupo y solo se
+      // valida la mesa de esta cuenta. Sin grupo, todas deben estar libres.
+      const tablesToCheck = requestedGroupId
+        ? [requestedTables[0].id]
+        : requestedTables.map((table) => table.id);
+
       const occupied = await this.prisma.orderTable.findFirst({
         where: {
-          tableId: { in: requestedTables.map((table) => table.id) },
+          tableId: { in: tablesToCheck },
           order: {
             organizationId,
             branchId: scopedBranchId,
@@ -481,6 +543,7 @@ export class OrdersService {
         data: {
           organizationId: organizationId ?? undefined,
           branchId: scopedBranchId,
+          groupId: requestedGroupId ?? undefined,
           userId,
           channel,
           partySize,
@@ -524,17 +587,33 @@ export class OrdersService {
       });
 
       if (requestedTables.length > 0) {
-        await tx.orderTable.createMany({
-          data: requestedTables.map((table, index) => ({
+        // Cada cuenta tiene una sola mesa. Las demás mesas de un grupo se
+        // registran en OrderGroupTable y no se mezclan con esta cuenta.
+        const primaryTable = requestedTables[0];
+
+        await tx.orderTable.create({
+          data: {
             orderId: order.id,
-            tableId: table.id,
-            isPrimary: index === 0,
-          })),
+            tableId: primaryTable.id,
+            isPrimary: true,
+          },
         });
       }
 
       return order;
     });
+
+    if (!requestedGroupId && requestedTableIds.length > 1 && organizationId) {
+      // Compatibilidad con clientes anteriores: varias mesas al abrir la
+      // cuenta ahora se interpretan como un grupo, no como una cuenta con
+      // varias mesas.
+      await this.groups.join(
+        { sub: userId, organizationId },
+        scopedBranchId,
+        requestedTableIds,
+        createdRow.id,
+      );
+    }
 
     const created = await this.prisma.order.findUniqueOrThrow({
       where: { id: createdRow.id },
@@ -603,6 +682,20 @@ export class OrdersService {
           splits: {
             where: { status: { not: SplitStatus.CANCELLED } },
             orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+          },
+          group: {
+            select: {
+              id: true,
+              label: true,
+              status: true,
+              tables: {
+                where: { leftAt: null },
+                select: {
+                  tableId: true,
+                  table: { select: { id: true, number: true } },
+                },
+              },
+            },
           },
         },
         orderBy: { createdAt: 'desc' },
@@ -731,8 +824,10 @@ export class OrdersService {
   }
 
   /**
-   * Reemplaza las mesas de una cuenta abierta. Sirve para cambiar de mesa y
-   * para juntar mesas libres sin mover los artículos ni los pagos.
+   * Cambia la mesa de una cuenta abierta sin grupo.
+   *
+   * Juntar mesas ya no se hace aquí: usa `POST /order-groups/join` para
+   * agrupar mesas sin mezclar sus cuentas.
    */
   async setOrderTables(
     user: JwtUser,
@@ -745,8 +840,10 @@ export class OrdersService {
 
     const uniqueIds = [...new Set(tableIds)];
 
-    if (uniqueIds.length === 0) {
-      throw new BadRequestException('Selecciona al menos una mesa');
+    if (uniqueIds.length !== 1) {
+      throw new BadRequestException(
+        'Una cuenta solo puede ocupar una mesa. Usa juntar mesas para agrupar.',
+      );
     }
 
     const order = await this.prisma.order.findFirst({
@@ -763,6 +860,11 @@ export class OrdersService {
     }
     if (!order.branchId) {
       throw new BadRequestException('La cuenta no tiene sucursal');
+    }
+    if (order.groupId) {
+      throw new BadRequestException(
+        'Separa la mesa del grupo antes de cambiarla de mesa',
+      );
     }
 
     const tables = await this.prisma.diningTable.findMany({
@@ -801,12 +903,12 @@ export class OrdersService {
 
     await this.prisma.$transaction(async (tx) => {
       await tx.orderTable.deleteMany({ where: { orderId } });
-      await tx.orderTable.createMany({
-        data: tables.map((table, index) => ({
+      await tx.orderTable.create({
+        data: {
           orderId,
-          tableId: table.id,
-          isPrimary: index === 0,
-        })),
+          tableId: primary.id,
+          isPrimary: true,
+        },
       });
       await tx.order.update({
         where: { id: orderId },
@@ -821,7 +923,7 @@ export class OrdersService {
           entityId: orderId,
           newValues: {
             from: previous,
-            to: tables.map((table) => table.id),
+            to: [primary.id],
           },
         },
       });
@@ -868,18 +970,24 @@ export class OrdersService {
       throw new BadRequestException('La sesión no tiene un negocio activo');
     }
 
+    const organizationId = user.organizationId;
+
     if (targetOrderId === sourceOrderId) {
       throw new BadRequestException('No puedes juntar una cuenta consigo misma');
     }
 
     const [target, source] = await Promise.all([
       this.prisma.order.findFirst({
-        where: { id: targetOrderId, organizationId: user.organizationId },
+        where: { id: targetOrderId, organizationId },
         include: { tables: true },
       }),
       this.prisma.order.findFirst({
-        where: { id: sourceOrderId, organizationId: user.organizationId },
-        include: { tables: true },
+        where: { id: sourceOrderId, organizationId },
+        include: {
+          tables: true,
+          rounds: { select: { id: true } },
+          guests: { select: { id: true } },
+        },
       }),
     ]);
 
@@ -920,6 +1028,9 @@ export class OrdersService {
       ? `Mesa ${source.tableNumber}`
       : 'Cuenta secundaria';
     const sourceTableIds = source.tables.map((row) => row.tableId);
+    const targetTableIds = target.tables.map((row) => row.tableId);
+    const sourceRoundIds = source.rounds.map((round) => round.id);
+    const sourceGuestIds = source.guests.map((guest) => guest.id);
 
     const merged = await this.prisma.$transaction(async (tx) => {
       await tx.orderRound.updateMany({
@@ -964,7 +1075,7 @@ export class OrdersService {
 
       await tx.auditLog.create({
         data: {
-          organizationId: user.organizationId,
+          organizationId,
           userId: user.sub,
           action: 'order.merged',
           entity: 'Order',
@@ -973,10 +1084,29 @@ export class OrdersService {
         },
       });
 
-      return tx.order.findUniqueOrThrow({
+      const mergeRecord = await tx.orderMerge.create({
+        data: {
+          organizationId,
+          branchId: target.branchId,
+          targetOrderId,
+          sourceOrderId,
+          targetTotal,
+          sourceTotal,
+          targetTableIds,
+          sourceTableIds,
+          sourceRoundIds,
+          sourceGuestIds,
+          status: OrderMergeStatus.ACTIVE,
+        },
+        select: { id: true },
+      });
+
+      const mergedOrder = await tx.order.findUniqueOrThrow({
         where: { id: targetOrderId },
         select: { total: true },
       });
+
+      return { total: mergedOrder.total, mergeId: mergeRecord.id };
     });
 
     const mergedTotal = Number(merged.total)
@@ -985,8 +1115,8 @@ export class OrdersService {
       const targetAmount = Math.min(Number(targetTotal), mergedTotal)
       const sourceAmount = Math.max(0, mergedTotal - targetAmount)
 
-      await this.splits.create(
-        user.organizationId,
+      const createdSplits = await this.splits.create(
+        organizationId,
         targetOrderId,
         {
           mode: SplitMode.CUSTOM,
@@ -997,16 +1127,318 @@ export class OrdersService {
         },
         true,
       );
+
+      // Se guarda la división del merge para poder cancelarla al separar.
+      const mergeSplit = createdSplits.find(
+        (split) => split.mode === SplitMode.CUSTOM && split.label === sourceLabel,
+      );
+
+      if (mergeSplit) {
+        await this.prisma.orderMerge.update({
+          where: { id: merged.mergeId },
+          data: { splitId: mergeSplit.id },
+        });
+      }
     }
 
     this.events.publish({
       type: 'ORDER_UPDATED',
-      organizationId: user.organizationId,
+      organizationId,
       branchId: target.branchId,
       orderId: targetOrderId,
     });
 
-    return this.get(user.organizationId, targetOrderId);
+    return this.get(organizationId, targetOrderId);
+  }
+
+  /**
+   * Deshace la última unión de cuentas de una mesa.
+   *
+   * Devuelve las rondas, clientes y mesas de la cuenta origen a su propia
+   * cuenta y la reabre. Las divisiones del merge eran una propuesta de
+   * reparto, por eso se cancelan; si ya hay pagos, la separación se bloquea.
+   */
+  async unmergeOrders(user: JwtUser, targetOrderId: string) {
+    const organizationId = user.organizationId;
+
+    if (!organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const merge = await this.prisma.orderMerge.findFirst({
+      where: {
+        targetOrderId,
+        organizationId,
+        status: OrderMergeStatus.ACTIVE,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (!merge) {
+      throw new NotFoundException('Esta cuenta no tiene una unión por deshacer');
+    }
+
+    const [target, source] = await Promise.all([
+      this.prisma.order.findFirst({
+        where: { id: targetOrderId, organizationId },
+        include: { tables: { include: { table: true } } },
+      }),
+      this.prisma.order.findFirst({
+        where: { id: merge.sourceOrderId, organizationId },
+        include: { tables: true },
+      }),
+    ]);
+
+    if (!target || !source) throw new NotFoundException('Cuenta no encontrada');
+
+    if (target.status !== OrderStatus.OPEN) {
+      throw new BadRequestException('Solo se pueden separar cuentas abiertas');
+    }
+
+    if (source.status !== OrderStatus.CANCELLED) {
+      throw new BadRequestException('La cuenta original ya no está disponible');
+    }
+
+    const payments = await this.prisma.payment.count({
+      where: {
+        orderId: { in: [targetOrderId, merge.sourceOrderId] },
+        status: { in: [PaymentStatus.PENDING, PaymentStatus.CONFIRMED] },
+      },
+    });
+
+    if (payments > 0) {
+      throw new BadRequestException(
+        'La cuenta ya tiene pagos; termina o anula los cobros antes de separarla',
+      );
+    }
+
+    const rounds = await this.prisma.orderRound.findMany({
+      where: { orderId: targetOrderId },
+      select: {
+        id: true,
+        status: true,
+        items: { select: { subtotal: true, guestId: true } },
+      },
+    });
+
+    const existingRoundIds = new Set(rounds.map((round) => round.id));
+    let sourceRoundIds = merge.sourceRoundIds.filter((id) =>
+      existingRoundIds.has(id),
+    );
+
+    if (sourceRoundIds.length === 0 && Number(merge.sourceTotal) > 0) {
+      // Merges anteriores al registro: se reconstruyen por importe. La suma
+      // de los artículos de la cuenta origen quedó en `sourceTotal`.
+      sourceRoundIds = this.pickRoundsByAmount(
+        rounds.filter((round) => round.status !== OrderRoundStatus.CANCELLED),
+        Number(merge.sourceTotal),
+      );
+    }
+
+    if (sourceRoundIds.length === 0 && Number(merge.sourceTotal) > 0) {
+      throw new BadRequestException(
+        'No se pudo reconstruir la cuenta original de esta unión; separa los artículos manualmente',
+      );
+    }
+
+    const movingRoundIds = new Set(sourceRoundIds);
+    const movingGuestIds = new Set(merge.sourceGuestIds);
+
+    for (const round of rounds) {
+      if (!movingRoundIds.has(round.id)) continue;
+      for (const item of round.items) {
+        if (item.guestId) movingGuestIds.add(item.guestId);
+      }
+    }
+
+    // Un cliente que todavía tiene artículos en la cuenta destino se queda.
+    for (const round of rounds) {
+      if (movingRoundIds.has(round.id)) continue;
+      for (const item of round.items) {
+        if (item.guestId) movingGuestIds.delete(item.guestId);
+      }
+    }
+
+    const targetTableIds = target.tables.map((row) => row.tableId);
+    let sourceTableIds = merge.sourceTableIds.filter((id) =>
+      targetTableIds.includes(id),
+    );
+
+    if (sourceTableIds.length === 0 && source.tableNumber && target.branchId) {
+      const table = await this.prisma.diningTable.findFirst({
+        where: {
+          branchId: target.branchId,
+          number: source.tableNumber,
+        },
+        select: {
+          id: true,
+          orders: {
+            select: { orderId: true, order: { select: { status: true } } },
+          },
+        },
+      });
+
+      if (table) {
+        const attachedToTarget = targetTableIds.includes(table.id);
+        const attachedElsewhere = table.orders.some(
+          (row) =>
+            row.orderId !== targetOrderId &&
+            row.order.status === OrderStatus.OPEN,
+        );
+
+        if (attachedToTarget || !attachedElsewhere) {
+          sourceTableIds = [table.id];
+        }
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      if (sourceRoundIds.length > 0) {
+        await tx.orderRound.updateMany({
+          where: { id: { in: sourceRoundIds }, orderId: targetOrderId },
+          data: { orderId: merge.sourceOrderId },
+        });
+      }
+
+      if (movingGuestIds.size > 0) {
+        await tx.orderGuest.updateMany({
+          where: {
+            id: { in: [...movingGuestIds] },
+            orderId: targetOrderId,
+          },
+          data: { orderId: merge.sourceOrderId },
+        });
+      }
+
+      if (sourceTableIds.length > 0) {
+        await tx.orderTable.deleteMany({
+          where: { orderId: targetOrderId, tableId: { in: sourceTableIds } },
+        });
+        await tx.orderTable.createMany({
+          data: sourceTableIds.map((tableId, index) => ({
+            orderId: merge.sourceOrderId,
+            tableId,
+            isPrimary: index === 0,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      await tx.orderSplit.updateMany({
+        where: {
+          orderId: { in: [targetOrderId, merge.sourceOrderId] },
+          status: { not: SplitStatus.CANCELLED },
+        },
+        data: { status: SplitStatus.CANCELLED },
+      });
+
+      await tx.order.update({
+        where: { id: merge.sourceOrderId },
+        data: { status: OrderStatus.OPEN },
+      });
+
+      await this.recalculateTotals(tx, targetOrderId);
+      await this.recalculateTotals(tx, merge.sourceOrderId);
+
+      await tx.orderMerge.update({
+        where: { id: merge.id },
+        data: { status: OrderMergeStatus.UNDONE, undoneAt: new Date() },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          userId: user.sub,
+          action: 'order.unmerged',
+          entity: 'Order',
+          entityId: targetOrderId,
+          newValues: {
+            sourceOrderId: merge.sourceOrderId,
+            sourceTotal: merge.sourceTotal.toFixed(2),
+            targetTotal: merge.targetTotal.toFixed(2),
+            rounds: sourceRoundIds.length,
+            tables: sourceTableIds.length,
+          },
+        },
+      });
+    });
+
+    this.events.publish({
+      type: 'ORDER_UPDATED',
+      organizationId,
+      branchId: target.branchId,
+      orderId: targetOrderId,
+    });
+    this.events.publish({
+      type: 'ORDER_UPDATED',
+      organizationId,
+      branchId: target.branchId,
+      orderId: merge.sourceOrderId,
+    });
+
+    return this.get(organizationId, targetOrderId);
+  }
+
+  /**
+   * Busca un conjunto de rondas cuya suma de artículos coincida con el importe
+   * original. Solo se usa con merges anteriores a `OrderMerge`, que no
+   * guardaron qué rondas se movieron.
+   */
+  private pickRoundsByAmount(
+    rounds: Array<{
+      id: string;
+      items: Array<{ subtotal: Prisma.Decimal }>;
+    }>,
+    amount: number,
+  ): string[] {
+    const target = Math.round(amount * 100);
+
+    if (target <= 0) return [];
+
+    const candidates = rounds
+      .map((round) => ({
+        id: round.id,
+        cents: round.items.reduce(
+          (sum, item) => sum + Math.round(Number(item.subtotal) * 100),
+          0,
+        ),
+      }))
+      .filter((round) => round.cents > 0 && round.cents <= target);
+
+    const seen = new Set<string>();
+    let explored = 0;
+
+    // Búsqueda con memo y tope de nodos: una unión antigua no debe poder
+    // bloquear la API con una combinación de rondas muy grande.
+    const search = (
+      index: number,
+      remaining: number,
+      picked: string[],
+    ): string[] | null => {
+      if (remaining === 0) return picked;
+      if (index >= candidates.length || remaining < 0) return null;
+      if (explored++ > 50_000) return null;
+
+      const key = `${index}:${remaining}`;
+      if (seen.has(key)) return null;
+      seen.add(key);
+
+      const candidate = candidates[index];
+
+      if (candidate.cents <= remaining) {
+        const withCandidate = search(
+          index + 1,
+          remaining - candidate.cents,
+          [...picked, candidate.id],
+        );
+
+        if (withCandidate) return withCandidate;
+      }
+
+      return search(index + 1, remaining, picked);
+    };
+
+    return search(0, target, []) ?? [];
   }
 
   /**
@@ -1929,6 +2361,8 @@ export class OrdersService {
           },
         },
       });
+
+      await this.groups.closeIfSettledInTransaction(tx, orderId);
     });
 
     this.events.publish({
@@ -4141,6 +4575,8 @@ export class OrdersService {
         newValues: { total: order.total.toFixed(2), automatic: true },
       },
     });
+
+    await this.groups.closeIfSettledInTransaction(tx, orderId);
 
     return true;
   }

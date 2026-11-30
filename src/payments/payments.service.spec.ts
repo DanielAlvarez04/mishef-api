@@ -23,6 +23,7 @@ function build() {
     prisma as never,
     events as never,
     splits as never,
+    {} as never, // groups
     analytics as never,
     providers as never,
   );

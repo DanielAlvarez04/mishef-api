@@ -15,6 +15,7 @@ import {
 } from '@prisma/client';
 
 import { PaymentsService, type PaymentActor } from '../payments/payments.service';
+import { PaymentBatchesService } from '../payments/payment-batches.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { TicketSequenceService } from '../tickets/ticket-sequence.service';
 import { MercadoPagoClient } from './mercadopago.client';
@@ -76,6 +77,7 @@ export class MercadoPagoPointService {
     private readonly receiptPrint: PointReceiptPrintService,
     private readonly receiptSettings: ReceiptTemplateSettingsService,
     private readonly payments: PaymentsService,
+    private readonly batches: PaymentBatchesService,
     private readonly config: ConfigService,
     private readonly tickets: TicketSequenceService,
   ) {}
@@ -269,6 +271,310 @@ export class MercadoPagoPointService {
 
       throw new BadRequestException(
         `No se pudo enviar el cobro a la terminal: ${message}`,
+      );
+    }
+  }
+
+  /**
+   * Envía a la terminal un solo cobro por el total del grupo. Los pagos hijos
+   * se confirman cuando el webhook o el polling reportan el cobro aprobado.
+   */
+  async createGroupCharge(
+    organizationId: string,
+    userId: string,
+    groupId: string,
+    dto: CreatePointChargeDto,
+  ) {
+    const group = await this.prisma.orderGroup.findFirst({
+      where: { id: groupId, organizationId },
+      include: {
+        tables: {
+          where: { leftAt: null },
+          include: { table: { select: { number: true } } },
+        },
+      },
+    });
+
+    if (!group) throw new NotFoundException('Grupo de mesas no encontrado');
+    if (group.status !== 'OPEN') {
+      throw new BadRequestException('El grupo de mesas ya está cerrado');
+    }
+
+    if (dto.amount < POINT_MIN_AMOUNT) {
+      throw new BadRequestException(
+        `El monto mínimo para cobrar con terminal es $${POINT_MIN_AMOUNT.toFixed(
+          2,
+        )}. Usa efectivo o transferencia.`,
+      );
+    }
+
+    const terminal = await this.resolveTerminal(
+      organizationId,
+      dto.terminalId,
+      group.branchId,
+    );
+
+    const created = await this.batches.create(
+      { sub: userId, organizationId },
+      groupId,
+      {
+        method: PaymentMethod.MERCADO_PAGO_POINT,
+        amount: dto.amount,
+        tipAmount: 0,
+        tipPercent: null,
+        tipSource: TipSource.NONE,
+        tipBaseAmount: null,
+        idempotencyKey: dto.idempotencyKey,
+        confirm: false,
+      },
+      { provider: true },
+    );
+
+    if (
+      created.providerOrderId ||
+      created.status !== PaymentStatus.PENDING
+    ) {
+      return created;
+    }
+
+    const accessToken = await this.tokens.getAccessToken(organizationId);
+    const label = group.tables.length
+      ? `Mesas ${group.tables
+          .map((row) => row.table.number)
+          .join(' + ')}`
+      : `Grupo ${group.id.slice(-6)}`;
+
+    try {
+      const mpOrder = await this.client.createOrder(
+        accessToken,
+        this.buildGroupOrderPayload(created, label, terminal.terminalId),
+        created.id,
+      );
+
+      return this.prisma.paymentBatch.update({
+        where: { id: created.id },
+        data: {
+          provider: PROVIDER,
+          providerOrderId: mpOrder.id,
+          providerPaymentId:
+            mpOrder.transactions?.payments?.[0]?.id ?? null,
+          providerStatus: mpOrder.status,
+          providerStatusDetail: mpOrder.status_detail ?? null,
+          terminalId: terminal.terminalId,
+          expiresAt: new Date(Date.now() + ORDER_TTL_MS),
+          providerData: toJson(mpOrder),
+        },
+        include: {
+          payments: {
+            orderBy: { createdAt: 'asc' },
+            include: {
+              order: {
+                select: {
+                  id: true,
+                  tableNumber: true,
+                  status: true,
+                  total: true,
+                },
+              },
+            },
+          },
+        },
+      });
+    } catch (error) {
+      const message = providerMessage(error);
+
+      if (isAmbiguousProviderError(error)) {
+        await this.prisma.paymentBatch.update({
+          where: { id: created.id },
+          data: {
+            provider: PROVIDER,
+            providerStatus: 'create_unknown',
+            providerStatusDetail: message.slice(0, 200),
+            terminalId: terminal.terminalId,
+            expiresAt: new Date(Date.now() + ORDER_TTL_MS),
+          },
+        });
+
+        throw new ServiceUnavailableException(
+          'No sabemos si el cobro llegó a la terminal. Revisa el dispositivo antes de reintentar: si no aparece, vuelve a enviarlo.',
+        );
+      }
+
+      await this.batches.cancel(organizationId, created.id, message);
+
+      throw new BadRequestException(
+        `No se pudo enviar el cobro a la terminal: ${message}`,
+      );
+    }
+  }
+
+  /** Consulta MP y aplica el estado al batch local (fallback del webhook). */
+  async syncGroupPayment(organizationId: string, batchId: string) {
+    const batch = await this.prisma.paymentBatch.findFirst({
+      where: { id: batchId, organizationId },
+    });
+
+    if (!batch) throw new NotFoundException('Cobro conjunto no encontrado');
+
+    if (batch.provider !== PROVIDER || !batch.providerOrderId) {
+      throw new BadRequestException(
+        'El cobro conjunto no es un cobro de Mercado Pago',
+      );
+    }
+
+    const accessToken = await this.tokens.getAccessToken(organizationId);
+    const order = await this.client.getOrder(
+      accessToken,
+      batch.providerOrderId,
+    );
+
+    await this.reconcileGroupOrder(organizationId, batch.id, order);
+
+    return this.prisma.paymentBatch.findUniqueOrThrow({
+      where: { id: batch.id },
+    });
+  }
+
+  async cancelGroupCharge(
+    organizationId: string,
+    batchId: string,
+  ) {
+    const batch = await this.prisma.paymentBatch.findFirst({
+      where: { id: batchId, organizationId },
+    });
+
+    if (!batch) throw new NotFoundException('Cobro conjunto no encontrado');
+
+    if (batch.status !== PaymentStatus.PENDING) {
+      throw new BadRequestException(
+        'Solo se puede cancelar un cobro pendiente',
+      );
+    }
+
+    if (batch.provider === PROVIDER && batch.providerOrderId) {
+      const accessToken = await this.tokens.getAccessToken(organizationId);
+
+      try {
+        const canceled = await this.client.cancelOrder(
+          accessToken,
+          batch.providerOrderId,
+        );
+
+        await this.prisma.paymentBatch.update({
+          where: { id: batch.id },
+          data: {
+            providerStatus: canceled.status,
+            providerStatusDetail: canceled.status_detail ?? null,
+            providerData: toJson(canceled),
+          },
+        });
+
+        if (canceled.status !== 'canceled') {
+          return this.prisma.paymentBatch.findUniqueOrThrow({
+            where: { id: batch.id },
+          });
+        }
+      } catch (error) {
+        throw new BadRequestException(
+          `No se pudo cancelar en la terminal: ${providerMessage(error)}`,
+        );
+      }
+    }
+
+    return this.batches.cancel(
+      organizationId,
+      batch.id,
+      'Cancelado desde el POS',
+    );
+  }
+
+  /**
+   * Aplica el estado de una order de MP al batch de un grupo.
+   * Es idempotente y lo usan el webhook y el polling.
+   */
+  async reconcileGroupOrder(
+    organizationId: string,
+    batchId: string,
+    order: MpOrder,
+  ): Promise<void> {
+    const providerPayment = order.transactions?.payments?.[0];
+    const status = order.status;
+    const detail = order.status_detail ?? null;
+
+    const previous = await this.prisma.paymentBatch.findUnique({
+      where: { id: batchId },
+      select: {
+        amount: true,
+        tipAmount: true,
+        userId: true,
+        tipRecipientId: true,
+        providerStatusDetail: true,
+      },
+    });
+
+    await this.prisma.paymentBatch.update({
+      where: { id: batchId },
+      data: {
+        provider: PROVIDER,
+        providerOrderId: order.id,
+        providerPaymentId: providerPayment?.id ?? undefined,
+        providerStatus: status,
+        providerStatusDetail: detail,
+        providerData: toJson(order),
+      },
+    });
+
+    if (status === 'processed') {
+      const terminalTip = readTerminalTip(providerPayment, previous?.amount);
+
+      if (terminalTip !== null) {
+        const currentTip = cents(previous?.tipAmount);
+
+        if (terminalTip > 0 || currentTip === 0) {
+          await this.batches.applyProviderTip(batchId, terminalTip / 100);
+        }
+      }
+
+      await this.batches.confirmByProvider(organizationId, batchId, {
+        paidAt: providerPayment?.date_approved
+          ? new Date(providerPayment.date_approved)
+          : undefined,
+        providerStatus: detail ?? undefined,
+      });
+
+      if (
+        detail === 'partially_refunded' &&
+        previous?.providerStatusDetail !== 'partially_refunded'
+      ) {
+        await this.prisma.auditLog.create({
+          data: {
+            organizationId,
+            userId: null,
+            action: 'payment_batch.partial_refund',
+            entity: 'PaymentBatch',
+            entityId: batchId,
+            newValues: {
+              source: 'mercado_pago_point',
+              providerStatus: status,
+              providerStatusDetail: detail,
+            },
+          },
+        });
+      }
+
+      return;
+    }
+
+    if (status === 'refunded' || status === 'charged_back') {
+      await this.batches.markRefunded(batchId, status);
+      return;
+    }
+
+    if (['failed', 'canceled', 'expired'].includes(status)) {
+      await this.batches.cancel(
+        organizationId,
+        batchId,
+        detail ?? status,
       );
     }
   }
@@ -820,6 +1126,44 @@ export class MercadoPagoPointService {
     }
 
     return terminal;
+  }
+
+  private buildGroupOrderPayload(
+    batch: {
+      id: string;
+      amount: Prisma.Decimal;
+    },
+    label: string,
+    terminalId: string,
+  ) {
+    const platformId = this.config.get<string>('MP_PLATFORM_ID');
+    const integratorId = this.config.get<string>('MP_INTEGRATOR_ID');
+    const sponsorId = this.config.get<string>('MP_SPONSOR_ID');
+
+    return {
+      type: 'point',
+      external_reference: batch.id,
+      expiration_time: 'PT5M',
+      description: `Naranja Pimienta · ${label}`.slice(0, 120),
+      transactions: {
+        payments: [{ amount: batch.amount.toFixed(2) }],
+      },
+      config: {
+        point: {
+          terminal_id: terminalId,
+          print_on_terminal: 'no_ticket',
+        },
+      },
+      ...(platformId || integratorId || sponsorId
+        ? {
+            integration_data: {
+              ...(platformId ? { platform_id: platformId } : {}),
+              ...(integratorId ? { integrator_id: integratorId } : {}),
+              ...(sponsorId ? { sponsor: { id: sponsorId } } : {}),
+            },
+          }
+        : {}),
+    };
   }
 
   private buildOrderPayload(

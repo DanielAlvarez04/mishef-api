@@ -20,6 +20,7 @@ import { ANALYTICS_EVENTS } from '../analytics/analytics.events';
 import { rolesHavePermission } from '../common/permissions';
 import { ACTIVE_ROUND_STATUSES } from '../common/order-rounds';
 import { OrdersEventsService } from '../orders/orders.events';
+import { OrderGroupsService } from '../orders/order-groups.service';
 import { OrderSplitsService } from '../orders/order-splits.service';
 import {
   CreatePaymentDto,
@@ -75,6 +76,7 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly events: OrdersEventsService,
     private readonly splits: OrderSplitsService,
+    private readonly groups: OrderGroupsService,
     private readonly analytics: AnalyticsService,
     private readonly providers: ProviderPaymentRegistry,
   ) {}
@@ -494,7 +496,7 @@ export class PaymentsService {
   }
 
   /** Exige una caja abierta para la sucursal de la cuenta. */
-  private async requireOpenSession(
+  async requireOpenSession(
     organizationId: string | null,
     branchId: string | null,
   ) {
@@ -1202,6 +1204,7 @@ export class PaymentsService {
         },
       });
 
+      await this.groups.closeIfSettledInTransaction(tx, orderId);
     });
 
     const updated = await this.prisma.order.findUniqueOrThrow({

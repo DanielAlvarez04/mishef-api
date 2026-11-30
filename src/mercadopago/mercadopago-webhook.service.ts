@@ -143,8 +143,38 @@ export class MercadoPagoWebhookService {
       });
 
       if (!payment || !payment.organizationId) {
-        await this.markEvent(event.id, 'payment_not_found');
-        return { ok: true, ignored: 'payment_not_found' };
+        const batch = await this.prisma.paymentBatch.findFirst({
+          where: { providerOrderId: dataId, provider: 'MERCADO_PAGO' },
+          select: { id: true, organizationId: true },
+        });
+
+        if (!batch?.organizationId) {
+          await this.markEvent(event.id, 'payment_not_found');
+          return { ok: true, ignored: 'payment_not_found' };
+        }
+
+        const accessToken = await this.tokens.getAccessToken(
+          batch.organizationId,
+        );
+        const order = await this.client.getOrder(accessToken, dataId);
+
+        if (
+          order.external_reference &&
+          order.external_reference !== batch.id
+        ) {
+          await this.markEvent(event.id, 'external_reference_mismatch');
+          return { ok: true, ignored: 'external_reference_mismatch' };
+        }
+
+        await this.point.reconcileGroupOrder(
+          batch.organizationId,
+          batch.id,
+          order,
+        );
+
+        await this.markEvent(event.id, null);
+
+        return { ok: true };
       }
 
       const accessToken = await this.tokens.getAccessToken(
@@ -261,7 +291,29 @@ export class MercadoPagoWebhookService {
         select: { organizationId: true, id: true },
       });
 
-      if (!known?.organizationId) return;
+      if (!known?.organizationId) {
+        const knownBatch = await this.prisma.paymentBatch.findFirst({
+          where: { providerPaymentId },
+          select: { organizationId: true, id: true },
+        });
+
+        if (!knownBatch?.organizationId) return;
+
+        const token = await this.tokens.getAccessToken(
+          knownBatch.organizationId,
+        );
+        const providerPayment = await this.client.getPayment(
+          token,
+          providerPaymentId,
+        );
+
+        await this.links.reconcileGroupPayment(
+          knownBatch.organizationId,
+          knownBatch.id,
+          providerPayment,
+        );
+        return;
+      }
 
       const token = await this.tokens.getAccessToken(known.organizationId);
       const providerPayment = await this.client.getPayment(
@@ -305,14 +357,33 @@ export class MercadoPagoWebhookService {
           select: { id: true },
         });
 
-        if (!payment) continue;
+        if (payment) {
+          await this.links.reconcilePayment(
+            connection.organizationId,
+            payment.id,
+            providerPayment,
+          );
+          return;
+        }
 
-        await this.links.reconcilePayment(
-          connection.organizationId,
-          payment.id,
-          providerPayment,
-        );
-        return;
+        const batch = await this.prisma.paymentBatch.findFirst({
+          where: {
+            id: providerPayment.external_reference,
+            organizationId: connection.organizationId,
+          },
+          select: { id: true },
+        });
+
+        if (batch) {
+          await this.links.reconcileGroupPayment(
+            connection.organizationId,
+            batch.id,
+            providerPayment,
+          );
+          return;
+        }
+
+        continue;
       } catch (error) {
         if (this.isTransient(error)) {
           transient = error;

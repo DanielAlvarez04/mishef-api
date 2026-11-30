@@ -87,6 +87,7 @@ export class PosDraftsService implements OnModuleInit, OnModuleDestroy {
         createdById: userId,
         createdByName,
         orderId: dto.orderId?.trim() || null,
+        groupId: dto.groupId?.trim() || null,
         channel: dto.channel ?? 'DINE_IN',
         tableNumber: dto.tableNumber?.trim() || null,
         tableId: dto.tableId?.trim() || null,
@@ -202,6 +203,7 @@ export class PosDraftsService implements OnModuleInit, OnModuleDestroy {
     return {
       id: draft.id,
       orderId: draft.orderId,
+      groupId: draft.groupId,
       channel: draft.channel,
       tableNumber: draft.tableNumber,
       tableId: draft.tableId,

@@ -176,6 +176,21 @@ enum SplitStatus {
   CANCELLED
 }
 
+/// Estado de un grupo de mesas. Mientras está abierto, sus mesas siguen
+/// ocupadas aunque cada cuenta se cobre por separado.
+enum OrderGroupStatus {
+  OPEN
+  CLOSED
+  CANCELLED
+}
+
+/// Estado de un merge legado de cuentas. Se conserva para el saneamiento de
+/// datos anteriores a los grupos de mesas.
+enum OrderMergeStatus {
+  ACTIVE
+  UNDONE
+}
+
 /// Origen del porcentaje de propina registrado.
 enum TipSource {
   NONE
@@ -274,10 +289,10 @@ enum PrepTimeSource {
 // ============================================================================
 
 model Organization {
-  id                  String      @id @default(cuid())
+  id                  String             @id @default(cuid())
   name                String
-  slug                String      @unique
-  domain              String?     @unique // dominio personalizado del negocio (ej. app.micafeteria.com)
+  slug                String             @unique
+  domain              String?            @unique // dominio personalizado del negocio (ej. app.micafeteria.com)
   /// Token que el negocio publica en `_mishef.<domain>` para demostrar control.
   domainToken         String?
   /// `null` mientras el dominio no esté verificado.
@@ -285,22 +300,23 @@ model Organization {
   /// Id del custom hostname en Cloudflare for SaaS.
   domainProviderId    String?
   /// El plan contratado incluye dominio propio.
-  customDomainEnabled Boolean     @default(false)
+  customDomainEnabled Boolean            @default(false)
   /// Cuántas veces el negocio cambió su dirección (máximo 1).
-  slugChanges         Int         @default(0)
+  slugChanges         Int                @default(0)
   /// Bytes ocupados en R2 (imágenes optimizadas y fotos de merma).
-  storageBytes        BigInt      @default(0)
+  storageBytes        BigInt             @default(0)
   slugAliases         SlugAlias[]
   diningTables        DiningTable[]
   diningZones         DiningZone[]
   tableReservations   TableReservation[]
-  taxRate             Decimal     @default(0.16) @db.Decimal(5, 4) // IVA por defecto del negocio (0.16 = 16 %)
+  orderGroups         OrderGroup[]
+  taxRate             Decimal            @default(0.16) @db.Decimal(5, 4) // IVA por defecto del negocio (0.16 = 16 %)
   /// Código ISO 4217 de la moneda del negocio (ver `src/common/currency.ts`).
-  currency            String      @default("MXN")
+  currency            String             @default("MXN")
   /// Color primario de la marca en formato `#rrggbb`. `null` = tema por defecto.
   brandColor          String?
   /// Tema visual del panel (clases `data-theme` / `theme-*` en globals.css).
-  theme               String      @default("default")
+  theme               String             @default("default")
   /// URL pública del logo (R2). `null` = icono genérico.
   logoUrl             String?
   /// Clave base de la imagen optimizada del logo en R2.
@@ -310,15 +326,15 @@ model Organization {
   /// Dirección escrita del negocio (para el ticket y el menú público).
   address             String?
   /// Coordenadas del negocio. Sirven para el mapa y las funciones por cercanía.
-  latitude            Decimal?    @db.Decimal(10, 7)
-  longitude           Decimal?    @db.Decimal(10, 7)
-  isActive            Boolean     @default(true)
+  latitude            Decimal?           @db.Decimal(10, 7)
+  longitude           Decimal?           @db.Decimal(10, 7)
+  isActive            Boolean            @default(true)
   /// Modo práctica: no se registra analítica de operación mientras esté activo.
-  practiceMode        Boolean     @default(false)
+  practiceMode        Boolean            @default(false)
   /// Fin automático del modo práctica (48 h desde el alta). `null` = manual.
   practiceUntil       DateTime?
-  createdAt           DateTime    @default(now())
-  updatedAt           DateTime    @updatedAt
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
 
   // Onboarding fields
   businessType                String? // Giro principal: restaurante, cafetería, etc.
@@ -512,28 +528,28 @@ model Membership {
 /// Sucursal física del negocio. Por ahora agrupa al personal; el inventario y
 /// los pedidos se irán vinculando por fases para no mezclar existencias.
 model Branch {
-  id                   String      @id @default(cuid())
-  organizationId       String
-  name                 String
-  address              String?
-  phone                String?
-  isActive             Boolean     @default(true)
+  id                    String                @id @default(cuid())
+  organizationId        String
+  name                  String
+  address               String?
+  phone                 String?
+  isActive              Boolean               @default(true)
   /// Modo de cocina de la sucursal. No hay modo a nivel organización.
-  kitchenMode          KitchenMode @default(GENERAL)
+  kitchenMode           KitchenMode           @default(GENERAL)
   /// Entrega por artículo o reteniendo hasta completar la ronda.
   kitchenDeliveryPolicy KitchenDeliveryPolicy @default(TOGETHER)
   /// Vista del selector de mesas en el POS.
-  tablePickerView      TablePickerView     @default(SALON)
+  tablePickerView       TablePickerView       @default(SALON)
   /// Porcentaje de propina sugerido en el POS (0 = sin sugerencia).
-  defaultTipPercent    Int         @default(0)
+  defaultTipPercent     Int                   @default(0)
   /// Plantilla del ticket de la sucursal. `null` = plantilla por defecto.
-  receiptTemplate      Json?
+  receiptTemplate       Json?
   /// Coordenadas del local para la geocerca del checador.
-  latitude             Decimal?    @db.Decimal(10, 7)
-  longitude            Decimal?    @db.Decimal(10, 7)
-  geofenceRadiusMeters Int         @default(150)
-  createdAt            DateTime    @default(now())
-  updatedAt            DateTime    @updatedAt
+  latitude              Decimal?              @db.Decimal(10, 7)
+  longitude             Decimal?              @db.Decimal(10, 7)
+  geofenceRadiusMeters  Int                   @default(150)
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
 
   organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   memberships  Membership[]
@@ -558,6 +574,7 @@ model Branch {
   diningTables          DiningTable[]
   diningZones           DiningZone[]
   tableReservations     TableReservation[]
+  orderGroups           OrderGroup[]
 
   @@unique([organizationId, name])
   @@index([organizationId, isActive])
@@ -1392,6 +1409,8 @@ model Order {
   id              String       @id @default(cuid())
   organizationId  String?
   branchId        String?
+  /// Grupo de mesas al que pertenece la cuenta, si está unida a otras mesas.
+  groupId         String?
   tableNumber     String?
   /// Número de comensales de la mesa (1–20).
   partySize       Int          @default(1)
@@ -1421,16 +1440,19 @@ model Order {
   /// Marca cuando la propina posterior al cierre quedó registrada o descartada.
   tipRegisteredAt DateTime?
 
-  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch       Branch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch         Branch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
   // `SetNull`: al eliminar la cuenta del usuario el pedido se conserva sin autor.
-  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
-  userId       String?
-  rounds       OrderRound[]
-  payments     Payment[]
-  guests       OrderGuest[]
-  splits       OrderSplit[]
-  tables       OrderTable[]
+  user           User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userId         String?
+  rounds         OrderRound[]
+  payments       Payment[]
+  guests         OrderGuest[]
+  splits         OrderSplit[]
+  tables         OrderTable[]
+  group          OrderGroup?   @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  mergesAsTarget OrderMerge[]  @relation("OrderMergeTarget")
+  mergesAsSource OrderMerge[]  @relation("OrderMergeSource")
 
   @@unique([branchId, ticketUid])
   @@index([organizationId, createdAt])
@@ -1439,6 +1461,77 @@ model Order {
   @@index([branchId, status, createdAt])
   @@index([branchId, createdAt])
   @@index([organizationId, ticketUid])
+  @@index([groupId, status])
+}
+
+/// Grupo operativo de mesas. No fusiona cuentas: solo registra qué mesas se
+/// usan juntas y qué cuentas pertenecen a cada mesa.
+model OrderGroup {
+  id             String           @id @default(cuid())
+  organizationId String
+  branchId       String
+  label          String?
+  status         OrderGroupStatus @default(OPEN)
+  createdById    String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  closedAt       DateTime?
+
+  organization Organization?     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?           @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  tables       OrderGroupTable[]
+  orders       Order[]
+  batches      PaymentBatch[]
+
+  @@index([organizationId, branchId, status])
+  @@index([branchId, status])
+}
+
+/// Mesa que forma parte de un grupo. Se conserva el historial con `leftAt`;
+/// solo puede haber una fila activa por mesa (índice parcial en la migración).
+model OrderGroupTable {
+  id       String    @id @default(cuid())
+  groupId  String
+  tableId  String
+  joinedAt DateTime  @default(now())
+  leftAt   DateTime?
+
+  group OrderGroup  @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  table DiningTable @relation(fields: [tableId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, tableId])
+  @@index([groupId, leftAt])
+  @@index([tableId, leftAt])
+}
+
+/// Merge legado de dos cuentas. La UI nueva ya no lo usa; se conserva para
+/// poder deshacer las cuentas fusionadas antes de eliminarlo del todo.
+model OrderMerge {
+  id             String           @id @default(cuid())
+  organizationId String
+  branchId       String?
+  targetOrderId  String
+  sourceOrderId  String
+  targetTotal    Decimal          @db.Decimal(12, 2)
+  sourceTotal    Decimal          @db.Decimal(12, 2)
+  /// Mesas que pertenecían a la cuenta origen.
+  sourceTableIds String[]         @default([])
+  /// Mesas que pertenecían a la cuenta destino.
+  targetTableIds String[]         @default([])
+  /// Rondas movidas de la origen a la destino.
+  sourceRoundIds String[]         @default([])
+  /// Clientes movidos de la origen a la destino.
+  sourceGuestIds String[]         @default([])
+  splitId        String?
+  status         OrderMergeStatus @default(ACTIVE)
+  createdAt      DateTime         @default(now())
+  undoneAt       DateTime?
+
+  targetOrder Order @relation("OrderMergeTarget", fields: [targetOrderId], references: [id], onDelete: Cascade)
+  sourceOrder Order @relation("OrderMergeSource", fields: [sourceOrderId], references: [id], onDelete: Cascade)
+
+  @@index([targetOrderId, status])
+  @@index([sourceOrderId])
 }
 
 /// Zona del salón (Salón, Terraza, Barra...). Agrupa mesas y define el
@@ -1466,30 +1559,31 @@ model DiningZone {
 
 /// Mesa física del salón. El número es único por sucursal.
 model DiningTable {
-  id             String            @id @default(cuid())
+  id             String           @id @default(cuid())
   organizationId String
   branchId       String
   number         String
   zoneId         String?
-  shape          DiningTableShape  @default(SQUARE)
+  shape          DiningTableShape @default(SQUARE)
   /// Posición y tamaño en el lienzo lógico de la zona.
-  posX           Int               @default(40)
-  posY           Int               @default(40)
-  width          Int               @default(64)
-  height         Int               @default(64)
+  posX           Int              @default(40)
+  posY           Int              @default(40)
+  width          Int              @default(64)
+  height         Int              @default(64)
   /// Orientación de la mesa: 0, 90, 180 o 270 grados.
-  rotation       Int               @default(0)
-  seats          Int               @default(4)
-  isActive       Boolean           @default(true)
-  sortOrder      Int               @default(0)
-  createdAt      DateTime          @default(now())
-  updatedAt      DateTime          @updatedAt
+  rotation       Int              @default(0)
+  seats          Int              @default(4)
+  isActive       Boolean          @default(true)
+  sortOrder      Int              @default(0)
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch       Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  zone         DiningZone?  @relation(fields: [zoneId], references: [id], onDelete: SetNull)
+  organization Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch             @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  zone         DiningZone?        @relation(fields: [zoneId], references: [id], onDelete: SetNull)
   orders       OrderTable[]
   reservations TableReservation[]
+  groupTables  OrderGroupTable[]
 
   @@unique([branchId, number])
   @@index([organizationId, branchId, isActive])
@@ -1526,8 +1620,8 @@ model OrderTable {
   isPrimary Boolean  @default(false)
   createdAt DateTime @default(now())
 
-  order Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  table DiningTable  @relation(fields: [tableId], references: [id], onDelete: Restrict)
+  order Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  table DiningTable @relation(fields: [tableId], references: [id], onDelete: Restrict)
 
   @@unique([orderId, tableId])
   @@index([tableId])
@@ -1538,32 +1632,34 @@ model OrderTable {
 /// No es una cuenta: no ocupa mesa, no genera tickets ni suma ventas. Caduca a
 /// los 15 minutos si nadie la reanuda, y la ve todo el personal de la sucursal.
 model PosDraft {
-  id              String       @id @default(cuid())
-  organizationId  String
-  branchId        String?
-  createdById     String?
-  createdByName   String?
+  id               String         @id @default(cuid())
+  organizationId   String
+  branchId         String?
+  createdById      String?
+  createdByName    String?
   /// Cuenta abierta de la que salió la captura, si aplica.
-  orderId         String?
-  channel         OrderChannel @default(DINE_IN)
-  tableNumber     String?
-  tableId         String?
-  customerName    String?
-  customerPhone   String?
-  customerSex     GuestSex?
+  orderId          String?
+  /// Grupo de mesas creado al juntar desde el pedido nuevo.
+  groupId          String?
+  channel          OrderChannel   @default(DINE_IN)
+  tableNumber      String?
+  tableId          String?
+  customerName     String?
+  customerPhone    String?
+  customerSex      GuestSex?
   customerAgeRange GuestAgeRange?
-  deliveryAddress String?
-  deliveryFee     Decimal      @default(0) @db.Decimal(12, 2)
-  partySize       Int          @default(1)
+  deliveryAddress  String?
+  deliveryFee      Decimal        @default(0) @db.Decimal(12, 2)
+  partySize        Int            @default(1)
   /// Líneas del carrito tal como las captura el POS (JSON).
-  cart            Json
+  cart             Json
   /// Comensales capturados (JSON).
-  guests          Json
+  guests           Json
   /// Total estimado solo para la bandeja; el definitivo lo calcula la cuenta.
-  total           Decimal      @default(0) @db.Decimal(12, 2)
-  expiresAt       DateTime
-  createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  total            Decimal        @default(0) @db.Decimal(12, 2)
+  expiresAt        DateTime
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
 
   @@index([organizationId, branchId, expiresAt])
   @@index([expiresAt])
@@ -1646,35 +1742,35 @@ model OrderRound {
 }
 
 model OrderItem {
-  id             String         @id @default(cuid())
-  orderRoundId   String
-  itemId         String         @map("productId")
-  itemVariantId  String?        @map("productVariantId")
+  id                 String            @id @default(cuid())
+  orderRoundId       String
+  itemId             String            @map("productId")
+  itemVariantId      String?           @map("productVariantId")
   // Copia histórica del catálogo al momento del pedido
-  itemName       String         @map("productName")
-  variantName    String?
-  itemPrice      Decimal        @map("productPrice") @db.Decimal(12, 2)
-  taxRate        Decimal?       @db.Decimal(5, 4)
-  taxAmount      Decimal        @default(0) @db.Decimal(12, 2)
-  quantity       Int            @default(1)
-  notes          String?
-  subtotal       Decimal        @db.Decimal(12, 2)
+  itemName           String            @map("productName")
+  variantName        String?
+  itemPrice          Decimal           @map("productPrice") @db.Decimal(12, 2)
+  taxRate            Decimal?          @db.Decimal(5, 4)
+  taxAmount          Decimal           @default(0) @db.Decimal(12, 2)
+  quantity           Int               @default(1)
+  notes              String?
+  subtotal           Decimal           @db.Decimal(12, 2)
   /// Descuento aplicado por una promoción del combo (no altera `itemPrice`).
-  discountAmount Decimal        @default(0) @db.Decimal(12, 2)
+  discountAmount     Decimal           @default(0) @db.Decimal(12, 2)
   /// Snapshot de la promoción aplicada, para reportes y marketing.
-  promotionId    String?
-  promotionName  String?
-  promotionType  PromotionType?
+  promotionId        String?
+  promotionName      String?
+  promotionType      PromotionType?
   /// Persona de la cuenta a la que pertenece la línea (opcional).
-  guestId        String?
+  guestId            String?
   /// Nombre de la persona al momento del pedido (se conserva si se elimina).
-  guestName      String?
+  guestName          String?
   /// Estación de cocina asignada al enviar la ronda (modo Avanzado).
-  stationId      String?
+  stationId          String?
   /// Snapshot de los minutos de preparación al enviar la ronda.
-  prepMinutes    Int?
+  prepMinutes        Int?
   /// Estado de cocina por artículo (independiente del estado de la ronda).
-  kitchenStatus  KitchenItemStatus @default(PENDING)
+  kitchenStatus      KitchenItemStatus @default(PENDING)
   kitchenStartedAt   DateTime?
   kitchenReadyAt     DateTime?
   /// Se llena cuando el artículo queda listo pero retenido por política TOGETHER.
@@ -1797,6 +1893,8 @@ model Payment {
   sessionId      String?
   /// Parte de la cuenta a la que se aplica el pago, si está dividida.
   splitId        String?
+  /// Cobro conjunto al que pertenece este pago, si se cobraron varias cuentas.
+  batchId        String?
 
   // Integración con proveedores de pago (Mercado Pago Point / link).
   provider             String?
@@ -1832,10 +1930,12 @@ model Payment {
   tipRecipient User?         @relation("PaymentTipRecipient", fields: [tipRecipientId], references: [id], onDelete: SetNull)
   session      CashSession?  @relation(fields: [sessionId], references: [id], onDelete: SetNull)
   split        OrderSplit?   @relation(fields: [splitId], references: [id], onDelete: SetNull)
+  batch        PaymentBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
 
   /// La idempotencia es por negocio: dos negocios pueden repetir la misma
   /// clave sin colisionar. Postgres permite varios `NULL`.
   @@unique([organizationId, idempotencyKey])
+  @@unique([batchId, orderId])
   @@index([organizationId, status, createdAt])
   @@index([organizationId, status, confirmedAt])
   @@index([branchId, createdAt])
@@ -1847,6 +1947,59 @@ model Payment {
   @@index([sessionId, reviewRequired])
   @@index([tipRecipientId])
   @@index([splitId])
+  @@index([batchId])
+}
+
+/// Cobro conjunto de varias cuentas de un grupo de mesas.
+///
+/// El batch es la operación (método, propina, proveedor e idempotencia); cada
+/// cuenta conserva su propio `Payment` hijo para no romper caja ni reportes.
+model PaymentBatch {
+  id             String        @id @default(cuid())
+  organizationId String?
+  branchId       String?
+  groupId        String
+  userId         String?
+  method         PaymentMethod
+  amount         Decimal       @db.Decimal(12, 2)
+  tipAmount      Decimal       @default(0) @db.Decimal(12, 2)
+  tipPercent     Decimal?      @db.Decimal(5, 2)
+  tipSource      TipSource     @default(NONE)
+  tipBaseAmount  Decimal?      @db.Decimal(12, 2)
+  tipRecipientId String?
+  cashReceived   Decimal?      @db.Decimal(12, 2)
+  changeGiven    Decimal?      @db.Decimal(12, 2)
+  status         PaymentStatus @default(PENDING)
+  sessionId      String?
+  idempotencyKey String?
+  reference      String?
+
+  // Proveedor (Point / link). Un solo cobro remoto cubre todo el batch.
+  provider             String?
+  providerOrderId      String?   @unique
+  providerPreferenceId String?   @unique
+  providerPaymentId    String?
+  providerCheckoutUrl  String?
+  providerStatus       String?
+  providerStatusDetail String?
+  terminalId           String?
+  expiresAt            DateTime?
+  providerData         Json?
+
+  paidAt        DateTime?
+  confirmedAt   DateTime?
+  confirmedById String?
+  cancelledAt   DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  group    OrderGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  payments Payment[]
+
+  @@unique([organizationId, idempotencyKey])
+  @@index([groupId, status])
+  @@index([sessionId])
+  @@index([provider, providerStatus])
 }
 
 // ============================================================================
@@ -2629,18 +2782,18 @@ model SlugAlias {
 // ============================================================================
 
 model KitchenStation {
-  id             String             @id @default(cuid())
+  id             String   @id @default(cuid())
   organizationId String
   branchId       String?
   name           String
   code           String
   color          String?
-  sortOrder      Int                @default(0)
+  sortOrder      Int      @default(0)
   /// Minutos objetivo de preparación; `null` = usa el estimado de la ronda o 15.
   slaMinutes     Int?
-  isActive       Boolean            @default(true)
-  createdAt      DateTime           @default(now())
-  updatedAt      DateTime           @updatedAt
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   branch       Branch?              @relation(fields: [branchId], references: [id], onDelete: Cascade)
@@ -2749,9 +2902,9 @@ model KitchenTicket {
   expoValidatedById    String?
   expoValidatedByName  String?
 
-  orderRound         OrderRound          @relation(fields: [orderRoundId], references: [id], onDelete: Cascade)
-  station            KitchenStation      @relation(fields: [stationId], references: [id], onDelete: Restrict)
-  assignedMembership Membership?         @relation("KitchenTicketAssignee", fields: [assignedMembershipId], references: [id], onDelete: SetNull)
+  orderRound         OrderRound             @relation(fields: [orderRoundId], references: [id], onDelete: Cascade)
+  station            KitchenStation         @relation(fields: [stationId], references: [id], onDelete: Restrict)
+  assignedMembership Membership?            @relation("KitchenTicketAssignee", fields: [assignedMembershipId], references: [id], onDelete: SetNull)
   items              KitchenTicketItem[]
   history            KitchenTicketHistory[]
 
@@ -2779,13 +2932,13 @@ model KitchenTicketItem {
 
 /// Historial de transiciones de un ticket de estación (auditoría).
 model KitchenTicketHistory {
-  id             String              @id @default(cuid())
+  id             String               @id @default(cuid())
   ticketId       String
   previousStatus KitchenTicketStatus?
   newStatus      KitchenTicketStatus
   changedById    String?
   changedByName  String?
-  changedAt      DateTime            @default(now())
+  changedAt      DateTime             @default(now())
   reason         String?
 
   ticket KitchenTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)

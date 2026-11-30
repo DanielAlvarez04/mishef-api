@@ -159,6 +159,12 @@ export class CreateOrderDto {
   @IsString({ each: true })
   tableIds?: string[];
 
+  /** Grupo de mesas al que pertenece la cuenta, si ya está unida. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  groupId?: string;
+
   @IsOptional()
   @IsBoolean()
   isTakeaway?: boolean;
