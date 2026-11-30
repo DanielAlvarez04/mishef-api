@@ -9,10 +9,12 @@ import { KitchenTicketingService } from '../kitchen/kitchen-ticketing.service';
 import { OrdersController } from './orders.controller';
 import { OrderSplitsController } from './order-splits.controller';
 import { OrderGroupsController } from './order-groups.controller';
+import { OrderGroupSplitsController } from './order-group-splits.controller';
 import { KitchenController } from './kitchen.controller';
 import { OrdersService } from './orders.service';
 import { OrderSplitsService } from './order-splits.service';
 import { OrderGroupsService } from './order-groups.service';
+import { OrderGroupSplitsService } from './order-group-splits.service';
 import { OrdersEventsService } from './orders.events';
 
 @Module({
@@ -21,6 +23,7 @@ import { OrdersEventsService } from './orders.events';
     OrdersController,
     OrderSplitsController,
     OrderGroupsController,
+    OrderGroupSplitsController,
     KitchenController,
     KitchenConfigController,
     KitchenTicketsController,
@@ -29,11 +32,12 @@ import { OrdersEventsService } from './orders.events';
     OrdersService,
     OrderSplitsService,
     OrderGroupsService,
+    OrderGroupSplitsService,
     OrdersEventsService,
     KitchenService,
     KitchenConfigService,
     KitchenTicketingService,
   ],
-  exports: [OrdersEventsService, KitchenService, OrderSplitsService, OrderGroupsService],
+  exports: [OrdersEventsService, KitchenService, OrderSplitsService, OrderGroupsService, OrderGroupSplitsService],
 })
 export class OrdersModule {}

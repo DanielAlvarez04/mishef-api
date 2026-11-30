@@ -18,6 +18,7 @@ type BatchActor = Pick<JwtUser, 'sub' | 'organizationId'>;
 import { PrismaService } from '../prisma/prisma.service';
 import { PaymentsService } from './payments.service';
 import { ProviderPaymentRegistry } from './provider-payment.registry';
+import { OrderGroupSplitsService } from '../orders/order-group-splits.service';
 import { CreateGroupPaymentDto } from './dto/payment-batches.dto';
 
 const batchInclude = {
@@ -46,6 +47,7 @@ export class PaymentBatchesService {
     private readonly prisma: PrismaService,
     private readonly payments: PaymentsService,
     private readonly providers: ProviderPaymentRegistry,
+    private readonly groupSplits: OrderGroupSplitsService,
   ) {}
 
   /**
@@ -180,7 +182,7 @@ export class PaymentBatchesService {
       }
     }
 
-    const allocations = group.orders
+    const available = group.orders
       .map((order) => {
         const confirmed = order.payments
           .filter((payment) => payment.status === PaymentStatus.CONFIRMED)
@@ -201,7 +203,7 @@ export class PaymentBatchesService {
       })
       .filter((allocation) => allocation.amount.gt(0));
 
-    const total = allocations.reduce(
+    const total = available.reduce(
       (sum, allocation) => sum.plus(allocation.amount),
       new Prisma.Decimal(0),
     );
@@ -210,17 +212,67 @@ export class PaymentBatchesService {
       throw new BadRequestException('El grupo no tiene saldo por cobrar');
     }
 
-    const amount =
-      dto.amount === undefined
-        ? total
-        : new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
+    const groupSplitId = dto.groupSplitId?.trim() || null;
+    const groupSplit = groupSplitId
+      ? await this.groupSplits.assertPaymentFits(
+          groupId,
+          groupSplitId,
+          new Prisma.Decimal(dto.amount ?? 0).toDecimalPlaces(2),
+        )
+      : null;
 
-    if (!amount.eq(total)) {
-      throw new BadRequestException(
-        `«Todo junto» cobra el saldo completo del grupo (${total.toFixed(
-          2,
-        )}). Para pagos parciales usa «Por cuenta».`,
-      );
+    let amount: Prisma.Decimal;
+    let allocations = available;
+
+    if (groupSplit) {
+      if (dto.amount === undefined) {
+        throw new BadRequestException('Indica el importe de esta parte');
+      }
+
+      amount = new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
+
+      if (amount.lte(0)) {
+        throw new BadRequestException('El importe debe ser mayor que cero');
+      }
+
+      if (groupSplit.orderId) {
+        const target = available.find(
+          (allocation) => allocation.orderId === groupSplit.orderId,
+        );
+
+        if (!target || amount.gt(target.amount)) {
+          throw new BadRequestException(
+            'El importe supera el saldo de la cuenta de esta parte',
+          );
+        }
+
+        allocations = [
+          {
+            orderId: target.orderId,
+            tableNumber: target.tableNumber,
+            amount,
+          },
+        ];
+      } else if (amount.eq(total)) {
+        // La última parte cubre todo el saldo restante: se asignan los saldos
+        // exactos para que ninguna cuenta quede con centavos sueltos.
+        allocations = available;
+      } else {
+        allocations = this.allocateProportionally(amount, available);
+      }
+    } else {
+      amount =
+        dto.amount === undefined
+          ? total
+          : new Prisma.Decimal(dto.amount).toDecimalPlaces(2);
+
+      if (!amount.eq(total)) {
+        throw new BadRequestException(
+          `«Todo junto» cobra el saldo completo del grupo (${total.toFixed(
+            2,
+          )}). Para pagos parciales usa «Por cuenta».`,
+        );
+      }
     }
 
     const tipAmount = new Prisma.Decimal(dto.tipAmount ?? 0).toDecimalPlaces(2);
@@ -282,6 +334,7 @@ export class PaymentBatchesService {
           organizationId,
           branchId: group.branchId,
           groupId: group.id,
+          groupSplitId,
           userId: user.sub,
           method: dto.method,
           amount,
@@ -481,6 +534,8 @@ export class PaymentBatchesService {
       });
     });
 
+    await this.groupSplits.recomputeStatus(batch.groupSplitId);
+
     return this.prisma.paymentBatch.findUniqueOrThrow({
       where: { id: batchId },
       include: batchInclude,
@@ -596,6 +651,8 @@ export class PaymentBatchesService {
       });
     });
 
+    await this.groupSplits.recomputeStatus(batch.groupSplitId);
+
     return this.prisma.paymentBatch.findUniqueOrThrow({
       where: { id: batchId },
       include: batchInclude,
@@ -700,6 +757,8 @@ export class PaymentBatchesService {
         },
       });
     });
+
+    await this.groupSplits.recomputeStatus(batch.groupSplitId);
   }
 
   /** Actualiza el batch a CONFIRMADO si todos sus hijos lo están. */
@@ -724,7 +783,7 @@ export class PaymentBatchesService {
       );
     }
 
-    return this.prisma.paymentBatch.update({
+    const updated = await this.prisma.paymentBatch.update({
       where: { id: batchId },
       data: {
         status: PaymentStatus.CONFIRMED,
@@ -733,6 +792,68 @@ export class PaymentBatchesService {
       },
       include: batchInclude,
     });
+
+    await this.groupSplits.recomputeStatus(updated.groupSplitId);
+
+    return updated;
+  }
+
+  /**
+   * Reparte un importe entre cuentas en proporción a su saldo, sin excederlo
+   * y sin perder centavos.
+   */
+  private allocateProportionally(
+    amount: Prisma.Decimal,
+    orders: Array<{
+      orderId: string;
+      amount: Prisma.Decimal;
+      tableNumber: string | null;
+    }>,
+  ) {
+    const totalCents = orders.reduce(
+      (sum, order) => sum + Math.round(Number(order.amount) * 100),
+      0,
+    );
+    const amountCents = Math.round(Number(amount) * 100);
+
+    if (totalCents <= 0 || amountCents <= 0) return [];
+    if (amountCents > totalCents) {
+      throw new BadRequestException(
+        'El importe supera el saldo disponible del grupo',
+      );
+    }
+
+    const rows = orders.map((order) => {
+      const balance = Math.round(Number(order.amount) * 100);
+      const exact = amountCents * balance;
+
+      return {
+        orderId: order.orderId,
+        tableNumber: order.tableNumber,
+        balance,
+        cents: Math.floor(exact / totalCents),
+        remainder: exact % totalCents,
+      };
+    });
+
+    let left = amountCents - rows.reduce((sum, row) => sum + row.cents, 0);
+
+    for (const row of [...rows].sort(
+      (left, right) => right.remainder - left.remainder,
+    )) {
+      if (left <= 0) break;
+      if (row.cents >= row.balance) continue;
+      row.cents += 1;
+      left -= 1;
+    }
+
+    return rows
+      .filter((row) => row.cents > 0)
+      .map((row) => ({
+        orderId: row.orderId,
+        tableNumber: row.tableNumber,
+        amount: new Prisma.Decimal(row.cents).dividedBy(100),
+      }));
   }
 
   private distributeTip(

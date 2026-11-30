@@ -72,6 +72,12 @@ export class CreateGroupPaymentDto {
   @IsString()
   @MaxLength(80)
   idempotencyKey?: string;
+
+  /** Parte de “Todo junto” que se está pagando, si está dividido. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  groupSplitId?: string;
 }
 
 export class CancelPaymentBatchDto {

@@ -33,6 +33,12 @@ export class CreatePointChargeDto {
   @MaxLength(40)
   splitId?: string;
 
+  /** Parte del cobro “Todo junto” que se está pagando, si está dividido. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  groupSplitId?: string;
+
   /**
    * Propina incluida en el mismo cobro de la terminal.
    *

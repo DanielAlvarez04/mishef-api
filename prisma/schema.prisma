@@ -184,6 +184,12 @@ enum OrderGroupStatus {
   CANCELLED
 }
 
+/// Cómo se reparte el total de un grupo cuando se cobra “Todo junto”.
+enum OrderGroupSplitMode {
+  BY_GUEST
+  EQUAL
+}
+
 /// Estado de un merge legado de cuentas. Se conserva para el saneamiento de
 /// datos anteriores a los grupos de mesas.
 enum OrderMergeStatus {
@@ -1440,19 +1446,20 @@ model Order {
   /// Marca cuando la propina posterior al cierre quedó registrada o descartada.
   tipRegisteredAt DateTime?
 
-  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch         Branch?       @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  organization   Organization?     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch         Branch?           @relation(fields: [branchId], references: [id], onDelete: SetNull)
   // `SetNull`: al eliminar la cuenta del usuario el pedido se conserva sin autor.
-  user           User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user           User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
   userId         String?
   rounds         OrderRound[]
   payments       Payment[]
   guests         OrderGuest[]
   splits         OrderSplit[]
+  groupSplits    OrderGroupSplit[]
   tables         OrderTable[]
-  group          OrderGroup?   @relation(fields: [groupId], references: [id], onDelete: SetNull)
-  mergesAsTarget OrderMerge[]  @relation("OrderMergeTarget")
-  mergesAsSource OrderMerge[]  @relation("OrderMergeSource")
+  group          OrderGroup?       @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  mergesAsTarget OrderMerge[]      @relation("OrderMergeTarget")
+  mergesAsSource OrderMerge[]      @relation("OrderMergeSource")
 
   @@unique([branchId, ticketUid])
   @@index([organizationId, createdAt])
@@ -1482,6 +1489,7 @@ model OrderGroup {
   tables       OrderGroupTable[]
   orders       Order[]
   batches      PaymentBatch[]
+  splits       OrderGroupSplit[]
 
   @@index([organizationId, branchId, status])
   @@index([branchId, status])
@@ -1502,6 +1510,31 @@ model OrderGroupTable {
   @@unique([groupId, tableId])
   @@index([groupId, leftAt])
   @@index([tableId, leftAt])
+}
+
+/// Parte de un cobro “Todo junto”. En BY_GUEST pertenece a una cuenta/cliente;
+/// en EQUAL solo guarda el importe y el pago se reparte entre las cuentas.
+model OrderGroupSplit {
+  id             String              @id @default(cuid())
+  groupId        String
+  /// Cuenta de la parte en BY_GUEST; `null` en EQUAL.
+  orderId        String?
+  guestId        String?
+  label          String?
+  mode           OrderGroupSplitMode
+  expectedAmount Decimal             @db.Decimal(12, 2)
+  status         SplitStatus         @default(OPEN)
+  sortOrder      Int                 @default(0)
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  group   OrderGroup     @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  order   Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  guest   OrderGuest?    @relation(fields: [guestId], references: [id], onDelete: SetNull)
+  batches PaymentBatch[]
+
+  @@index([groupId, status])
+  @@index([orderId])
 }
 
 /// Merge legado de dos cuentas. La UI nueva ya no lo usa; se conserva para
@@ -1680,9 +1713,10 @@ model OrderGuest {
   sortOrder Int            @default(0)
   createdAt DateTime       @default(now())
 
-  order  Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  items  OrderItem[]
-  splits OrderSplit[]
+  order       Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  items       OrderItem[]
+  splits      OrderSplit[]
+  groupSplits OrderGroupSplit[]
 
   @@index([orderId])
 }
@@ -1960,6 +1994,8 @@ model PaymentBatch {
   branchId       String?
   groupId        String
   userId         String?
+  /// Parte del cobro “Todo junto” a la que aplica este batch, si está dividido.
+  groupSplitId   String?
   method         PaymentMethod
   amount         Decimal       @db.Decimal(12, 2)
   tipAmount      Decimal       @default(0) @db.Decimal(12, 2)
@@ -1993,11 +2029,13 @@ model PaymentBatch {
   createdAt     DateTime  @default(now())
   updatedAt     DateTime  @updatedAt
 
-  group    OrderGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
-  payments Payment[]
+  group      OrderGroup       @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  groupSplit OrderGroupSplit? @relation(fields: [groupSplitId], references: [id], onDelete: SetNull)
+  payments   Payment[]
 
   @@unique([organizationId, idempotencyKey])
   @@index([groupId, status])
+  @@index([groupSplitId])
   @@index([sessionId])
   @@index([provider, providerStatus])
 }

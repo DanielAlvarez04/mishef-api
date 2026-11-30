@@ -325,6 +325,7 @@ export class MercadoPagoPointService {
         tipSource: TipSource.NONE,
         tipBaseAmount: null,
         idempotencyKey: dto.idempotencyKey,
+        groupSplitId: dto.groupSplitId,
         confirm: false,
       },
       { provider: true },

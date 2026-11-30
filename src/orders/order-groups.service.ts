@@ -629,6 +629,7 @@ export class OrderGroupsService implements OnModuleInit, OnModuleDestroy {
       return {
         id: order.id,
         tableNumber: order.tableNumber,
+        ticketNumber: order.ticketNumber,
         status: order.status,
         partySize: order.partySize,
         channel: order.channel,
@@ -848,6 +849,11 @@ export class OrderGroupsService implements OnModuleInit, OnModuleDestroy {
     await tx.orderGroupTable.updateMany({
       where: { groupId, leftAt: null },
       data: { leftAt: now },
+    });
+
+    await tx.orderGroupSplit.updateMany({
+      where: { groupId, status: { not: SplitStatus.CANCELLED } },
+      data: { status: SplitStatus.CANCELLED },
     });
 
     await tx.order.updateMany({

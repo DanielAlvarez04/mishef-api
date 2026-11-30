@@ -243,6 +243,7 @@ export class MercadoPagoLinkService {
         tipSource: dto.tipSource,
         tipBaseAmount: dto.tipBaseAmount,
         idempotencyKey: dto.idempotencyKey,
+        groupSplitId: dto.groupSplitId,
         confirm: false,
       },
       { provider: true },
