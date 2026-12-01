@@ -14,6 +14,8 @@ export interface KitchenHistoricalStats {
   averageMinutes: number | null;
   /** Mediana de minutos entre listo y entregado; `null` sin muestras. */
   averageDeliveryMinutes: number | null;
+  /** Mediana de minutos entre listo y recogido por el mesero. */
+  averagePickupMinutes: number | null;
   /** Mediana de minutos retenido después de listo; `null` sin muestras. */
   averageHoldMinutes: number | null;
   /** Muestras usadas para la mediana de preparación. */
@@ -58,6 +60,7 @@ export class KitchenService {
       select: {
         kitchenPrepMinutes: true,
         kitchenPrepSource: true,
+        kitchenQueueMinutes: true,
         kitchenSuggestOrder: true,
       },
     });
@@ -81,6 +84,7 @@ export class KitchenService {
 
     return {
       prepMinutes: organization.kitchenPrepMinutes,
+      queueMinutes: organization.kitchenQueueMinutes,
       source: organization.kitchenPrepSource,
       suggestOrder: organization.kitchenSuggestOrder,
       deliveryPolicy:
@@ -115,6 +119,7 @@ export class KitchenService {
       select: {
         kitchenPrepMinutes: true,
         kitchenPrepSource: true,
+        kitchenQueueMinutes: true,
         kitchenSuggestOrder: true,
       },
     });
@@ -126,6 +131,7 @@ export class KitchenService {
     const data: {
       kitchenPrepMinutes?: number;
       kitchenPrepSource?: PrepTimeSource;
+      kitchenQueueMinutes?: number;
       kitchenSuggestOrder?: boolean;
     } = {};
 
@@ -134,6 +140,13 @@ export class KitchenService {
       dto.prepMinutes !== current.kitchenPrepMinutes
     ) {
       data.kitchenPrepMinutes = dto.prepMinutes;
+    }
+
+    if (
+      dto.queueMinutes !== undefined &&
+      dto.queueMinutes !== current.kitchenQueueMinutes
+    ) {
+      data.kitchenQueueMinutes = dto.queueMinutes;
     }
 
     if (
@@ -183,6 +196,7 @@ export class KitchenService {
       return {
         averageMinutes: null,
         averageDeliveryMinutes: null,
+        averagePickupMinutes: null,
         averageHoldMinutes: null,
         samples: 0,
         itemSamples: 0,
@@ -214,6 +228,7 @@ export class KitchenService {
         select: {
           kitchenStartedAt: true,
           kitchenReadyAt: true,
+          kitchenPickedUpAt: true,
           kitchenHeldAt: true,
           kitchenReleasedAt: true,
           kitchenDeliveredAt: true,
@@ -296,6 +311,24 @@ export class KitchenService {
           60_000,
       )
       .filter(validMinutes);
+    const pickupDurations = items
+      .filter(
+        (
+          item,
+        ): item is typeof item & {
+          kitchenReadyAt: Date;
+          kitchenPickedUpAt: Date;
+        } =>
+          item.kitchenReadyAt !== null &&
+          item.kitchenPickedUpAt !== null,
+      )
+      .map(
+        (item) =>
+          (item.kitchenPickedUpAt.getTime() -
+            item.kitchenReadyAt.getTime()) /
+          60_000,
+      )
+      .filter(validMinutes);
     const holdDurations = items
       .filter(
         (
@@ -335,6 +368,7 @@ export class KitchenService {
       averageMinutes:
         average === null ? null : Math.max(1, Math.round(average)),
       averageDeliveryMinutes: toMinutes(median(deliveryDurations)),
+      averagePickupMinutes: toMinutes(median(pickupDurations)),
       averageHoldMinutes: toMinutes(median(holdDurations)),
       samples: durations.length,
       itemSamples: itemDurations.length,

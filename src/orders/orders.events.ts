@@ -21,14 +21,26 @@ export interface OrderEvent {
   orderId: string;
   roundId?: string;
   status?: string;
+  /**
+   * Usuario que debe recibir el aviso de "listo": quien envió la ronda.
+   * En rondas antiguas sin `sentById` se usa el dueño de la cuenta.
+   */
+  userId?: string | null;
+  /** Mesa del pedido, para redactar el aviso sin consultar la cuenta. */
+  tableNumber?: string | null;
+  /** Artículo que quedó listo (modo de entrega por artículo). */
+  orderItemId?: string;
+  itemName?: string;
+  /** Solo los eventos que deben avisar al mesero en el POS. */
+  notifyReady?: boolean;
   at: string;
 }
 
 /**
- * Difusión de cambios de pedidos para el tablero de cocina.
+ * Difusión de cambios de pedidos para el tablero de cocina y los avisos del POS.
  *
  * El canal es único para todo el proceso, así que cada evento viaja con su
- * organización y sucursal: el controlador SSE filtra antes de enviarlo, para
+ * organización y sucursal: cada controlador SSE filtra antes de enviarlo, para
  * que una cocina nunca reciba identificadores de otro negocio.
  *
  * En memoria: suficiente para una sola instancia de la API (el entorno actual).

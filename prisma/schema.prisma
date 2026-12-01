@@ -363,6 +363,8 @@ model Organization {
   kitchenPrepMinutes  Int            @default(15)
   /// De dónde sale el tiempo base: manual o promedio histórico real.
   kitchenPrepSource   PrepTimeSource @default(MANUAL)
+  /// Minutos máximos que una ronda puede esperar en cola antes de empezar.
+  kitchenQueueMinutes Int            @default(5)
   /// Priorizar la cola de cocina por urgencia en lugar de llegada.
   kitchenSuggestOrder Boolean        @default(true)
 
@@ -474,6 +476,7 @@ model User {
   emailVerificationToken        EmailVerificationToken?
   passwordResetToken            PasswordResetToken?
   orderStatusHistories          OrderStatusHistory[]
+  orderRoundsSent               OrderRound[]            @relation("OrderRoundSentBy")
   tipPayments                   Payment[]               @relation("PaymentTipRecipient")
   cashSessionsOpened            CashSession[]           @relation("CashSessionOpenedBy")
   cashSessionsClosed            CashSession[]           @relation("CashSessionClosedBy")
@@ -1754,8 +1757,11 @@ model OrderRound {
   firedAt          DateTime?
   idempotencyKey   String?          @unique
   sentAt           DateTime?
+  /// Usuario que envió la ronda; recibe el aviso cuando cocina la termina.
+  sentById         String?
   startedAt        DateTime?
   readyAt          DateTime?
+  pickedUpAt       DateTime?
   deliveredAt      DateTime?
   cancelledAt      DateTime?
   /// Tiempo estimado de preparación al enviar la ronda, en minutos.
@@ -1767,12 +1773,14 @@ model OrderRound {
 
   order         Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
   course        KitchenCourse?       @relation(fields: [courseId], references: [id], onDelete: SetNull)
+  sentBy        User?                @relation("OrderRoundSentBy", fields: [sentById], references: [id], onDelete: SetNull)
   items         OrderItem[]
   statusHistory OrderStatusHistory[]
   tickets       KitchenTicket[]
 
   @@index([orderId])
   @@index([status, createdAt])
+  @@index([sentById])
 }
 
 model OrderItem {
@@ -1807,6 +1815,8 @@ model OrderItem {
   kitchenStatus      KitchenItemStatus @default(PENDING)
   kitchenStartedAt   DateTime?
   kitchenReadyAt     DateTime?
+  /// Se llena cuando el artículo sale de cocina (recogido por el mesero).
+  kitchenPickedUpAt  DateTime?
   /// Se llena cuando el artículo queda listo pero retenido por política TOGETHER.
   kitchenHeldAt      DateTime?
   /// Se llena cuando la retención se libera (automática o manual).

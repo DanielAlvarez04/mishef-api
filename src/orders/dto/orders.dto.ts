@@ -281,6 +281,11 @@ export class TransitionRoundDto {
   status!: OrderRoundStatus;
 
   @IsOptional()
+  @IsBoolean()
+  /** Cocina declara la ronda lista o recogida sin tocar los artículos pendientes. */
+  partial?: boolean;
+
+  @IsOptional()
   @IsString()
   @MaxLength(200)
   reason?: string;

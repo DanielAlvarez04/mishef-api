@@ -10,6 +10,13 @@ export class UpdateKitchenSettingsDto {
   @Max(MAX_PREP_MINUTES)
   prepMinutes?: number;
 
+  /** Minutos máximos de espera en cola antes de empezar. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(60)
+  queueMinutes?: number;
+
   /** Manual o promedio histórico real. */
   @IsOptional()
   @IsEnum(PrepTimeSource)

@@ -1746,6 +1746,7 @@ export class OrdersService {
           heldAt: hold ? new Date() : null,
           firedAt: advanced && !hold && !paymentPending ? new Date() : null,
           sentAt: new Date(),
+          sentById: userId,
           idempotencyKey,
           estimatedMinutes,
           items: { create: itemsWithGuest },
@@ -2180,7 +2181,7 @@ export class OrdersService {
 
     const round = await this.prisma.orderRound.findFirst({
       where: { id: roundId, orderId },
-      select: { id: true, status: true },
+      select: { id: true, status: true, sentById: true },
     });
 
     if (!round) {
@@ -2194,8 +2195,26 @@ export class OrdersService {
     }
 
     const now = new Date();
+    const partial = dto.partial === true;
 
     const result = await this.prisma.$transaction(async (tx) => {
+      if (partial && dto.status === OrderRoundStatus.PICKED_UP) {
+        await this.pickupReadyItems(tx, roundId);
+
+        await this.syncRoundFromItems(tx, roundId, userId);
+
+        const updated = await tx.orderRound.findUniqueOrThrow({
+          where: { id: roundId },
+          include: roundInclude,
+        });
+
+        return {
+          updated,
+          warnings: [] as ConsumptionWarning[],
+          orderClosed: false,
+        };
+      }
+
       // Guarda contra dobles clics / reintentos: solo una petición gana.
       const claimed = await tx.orderRound.updateMany({
         where: { id: roundId, orderId, status: round.status },
@@ -2205,6 +2224,9 @@ export class OrdersService {
             ? { startedAt: now }
             : {}),
           ...(dto.status === OrderRoundStatus.READY ? { readyAt: now } : {}),
+          ...(dto.status === OrderRoundStatus.PICKED_UP
+            ? { pickedUpAt: now }
+            : {}),
           ...(dto.status === OrderRoundStatus.DELIVERED
             ? { deliveredAt: now }
             : {}),
@@ -2220,12 +2242,27 @@ export class OrdersService {
         );
       }
 
-      await this.mirrorRoundStatusToItems(
-        tx,
-        roundId,
-        dto.status,
-        dto.reason,
-      );
+      if (partial && dto.status === OrderRoundStatus.READY) {
+        const readyCount = await tx.orderItem.count({
+          where: {
+            orderRoundId: roundId,
+            kitchenStatus: KitchenItemStatus.READY,
+          },
+        });
+
+        if (readyCount === 0) {
+          throw new BadRequestException(
+            'Marca al menos un artículo como listo antes de cerrar la ronda',
+          );
+        }
+      } else {
+        await this.mirrorRoundStatusToItems(
+          tx,
+          roundId,
+          dto.status,
+          dto.reason,
+        );
+      }
 
       const warnings =
         dto.status === OrderRoundStatus.PREPARING
@@ -2274,6 +2311,9 @@ export class OrdersService {
       orderId,
       roundId,
       status: dto.status,
+      userId: round.sentById ?? order.userId,
+      tableNumber: order.tableNumber,
+      notifyReady: dto.status === OrderRoundStatus.READY,
     });
 
     return { ...result.updated, warnings: result.warnings };
@@ -2454,6 +2494,86 @@ export class OrdersService {
     return this.finishRoundFromPos(user, orderId, roundId, 'DELIVER');
   }
 
+  /**
+   * Marca como recogidos los artículos listos de una ronda desde el POS.
+   *
+   * Es el paso previo a la entrega: el mesero toma lo que ya está listo y
+   * después registra el entregado. Los pendientes siguen en cocina.
+   */
+  async pickupRoundFromPos(
+    user: JwtUser,
+    orderId: string,
+    roundId: string,
+  ) {
+    if (!user.organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const round = await this.prisma.orderRound.findFirst({
+      where: {
+        id: roundId,
+        orderId,
+        order: { organizationId: user.organizationId },
+      },
+      select: {
+        id: true,
+        status: true,
+        order: { select: { branchId: true } },
+      },
+    });
+
+    if (!round) throw new NotFoundException('Ronda no encontrada');
+
+    if (
+      round.status !== OrderRoundStatus.READY &&
+      round.status !== OrderRoundStatus.PICKED_UP
+    ) {
+      throw new BadRequestException('La ronda todavía no está lista');
+    }
+
+    const now = new Date();
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.kitchenTicket.updateMany({
+        where: {
+          orderRoundId: roundId,
+          status: KitchenTicketStatus.READY,
+        },
+        data: {
+          status: KitchenTicketStatus.PICKED_UP,
+          pickedUpAt: now,
+        },
+      });
+
+      await tx.kitchenTicketItem.updateMany({
+        where: {
+          ticket: { orderRoundId: roundId },
+          status: KitchenItemStatus.READY,
+        },
+        data: { status: KitchenItemStatus.PICKED_UP },
+      });
+
+      await this.pickupReadyItems(tx, roundId);
+      await this.syncRoundFromItems(tx, roundId, user.sub);
+
+      return tx.orderRound.findUniqueOrThrow({
+        where: { id: roundId },
+        include: roundInclude,
+      });
+    });
+
+    this.events.publish({
+      type: 'ROUND_UPDATED',
+      organizationId: user.organizationId,
+      branchId: round.order.branchId,
+      orderId,
+      roundId,
+      status: updated.status,
+    });
+
+    return updated;
+  }
+
   /** Cancela una ronda desde el POS, en modo General o Avanzado. */
   cancelRoundFromPos(user: JwtUser, orderId: string, roundId: string) {
     return this.finishRoundFromPos(user, orderId, roundId, 'CANCEL');
@@ -2591,17 +2711,37 @@ export class OrdersService {
           action === 'CANCEL' ? 'Cancelada desde el POS' : undefined,
         );
         await this.syncRoundFromItems(tx, roundId, user.sub);
+      } else if (action === 'DELIVER') {
+        await tx.orderItem.updateMany({
+          where: {
+            orderRoundId: roundId,
+            kitchenStatus: KitchenItemStatus.READY,
+          },
+          data: {
+            kitchenStatus: KitchenItemStatus.DELIVERED,
+            kitchenPickedUpAt: now,
+            kitchenDeliveredAt: now,
+          },
+        });
+
+        await tx.orderItem.updateMany({
+          where: {
+            orderRoundId: roundId,
+            kitchenStatus: KitchenItemStatus.PICKED_UP,
+          },
+          data: {
+            kitchenStatus: KitchenItemStatus.DELIVERED,
+            kitchenDeliveredAt: now,
+          },
+        });
+
+        await this.syncRoundFromItems(tx, roundId, user.sub);
       } else {
         const claimed = await tx.orderRound.updateMany({
           where: { id: roundId, status: round.status },
           data: {
-            status:
-              action === 'DELIVER'
-                ? OrderRoundStatus.DELIVERED
-                : OrderRoundStatus.CANCELLED,
-            ...(action === 'DELIVER'
-              ? { deliveredAt: now }
-              : { cancelledAt: now }),
+            status: OrderRoundStatus.CANCELLED,
+            cancelledAt: now,
           },
         });
 
@@ -2614,25 +2754,17 @@ export class OrdersService {
         await this.mirrorRoundStatusToItems(
           tx,
           roundId,
-          action === 'DELIVER'
-            ? OrderRoundStatus.DELIVERED
-            : OrderRoundStatus.CANCELLED,
-          action === 'CANCEL' ? 'Cancelada desde el POS' : undefined,
+          OrderRoundStatus.CANCELLED,
+          'Cancelada desde el POS',
         );
 
         await tx.orderStatusHistory.create({
           data: {
             orderRoundId: roundId,
             previousStatus: round.status,
-            newStatus:
-              action === 'DELIVER'
-                ? OrderRoundStatus.DELIVERED
-                : OrderRoundStatus.CANCELLED,
+            newStatus: OrderRoundStatus.CANCELLED,
             changedById: user.sub,
-            reason:
-              action === 'DELIVER'
-                ? 'Entregada desde el POS'
-                : 'Cancelada desde el POS',
+            reason: 'Cancelada desde el POS',
           },
         });
       }
@@ -2943,6 +3075,7 @@ export class OrdersService {
           },
         },
         _count: { select: { items: true } },
+        items: { select: { kitchenStatus: true } },
       },
       orderBy: [{ sentAt: 'asc' }, { createdAt: 'asc' }],
     });
@@ -2998,7 +3131,14 @@ export class OrdersService {
         ...(filters.status
           ? { kitchenStatus: filters.status }
           : filters.deliveryOnly
-            ? { kitchenStatus: KitchenItemStatus.READY }
+            ? {
+                kitchenStatus: {
+                  in: [
+                    KitchenItemStatus.READY,
+                    KitchenItemStatus.PICKED_UP,
+                  ],
+                },
+              }
             : { kitchenStatus: { notIn: [KitchenItemStatus.DELIVERED, KitchenItemStatus.VOID] } }),
         ...(filters.status === KitchenItemStatus.DELIVERED
           ? { kitchenDeliveredAt: { gte: recentCutoff } }
@@ -3183,6 +3323,7 @@ export class OrdersService {
             status: true,
             sentAt: true,
             createdAt: true,
+            sentById: true,
             order: {
               select: {
                 id: true,
@@ -3191,6 +3332,7 @@ export class OrdersService {
                 tableNumber: true,
                 isTakeaway: true,
                 status: true,
+                userId: true,
               },
             },
           },
@@ -3276,6 +3418,9 @@ export class OrdersService {
           ...(status === KitchenItemStatus.READY &&
           item.kitchenReadyAt === null
             ? { kitchenReadyAt: now }
+            : {}),
+          ...(status === KitchenItemStatus.PICKED_UP
+            ? { kitchenPickedUpAt: now }
             : {}),
           ...(status === KitchenItemStatus.DELIVERED
             ? { kitchenDeliveredAt: now }
@@ -3376,6 +3521,12 @@ export class OrdersService {
       orderId: item.orderRound.orderId,
       roundId: item.orderRoundId,
       status: result.roundStatus ?? undefined,
+      userId: item.orderRound.sentById ?? item.orderRound.order.userId,
+      tableNumber: item.orderRound.order.tableNumber,
+      notifyReady: status === KitchenItemStatus.READY,
+      ...(status === KitchenItemStatus.READY
+        ? { orderItemId, itemName: item.itemName }
+        : {}),
     });
 
     return {
@@ -3568,7 +3719,10 @@ export class OrdersService {
           orderRoundId: roundId,
           kitchenStatus: KitchenItemStatus.READY,
         },
-        data: { kitchenStatus: KitchenItemStatus.PICKED_UP },
+        data: {
+          kitchenStatus: KitchenItemStatus.PICKED_UP,
+          kitchenPickedUpAt: now,
+        },
       });
       return;
     }
@@ -3655,7 +3809,10 @@ export class OrdersService {
           id: { in: orderItemIds },
           kitchenStatus: KitchenItemStatus.READY,
         },
-        data: { kitchenStatus: KitchenItemStatus.PICKED_UP },
+        data: {
+          kitchenStatus: KitchenItemStatus.PICKED_UP,
+          kitchenPickedUpAt: now,
+        },
       });
       return;
     }
@@ -3712,6 +3869,25 @@ export class OrdersService {
   }
 
   /** Recalcula el estado de una ronda a partir del estado de sus artículos. */
+  /** Marca como recogidos solo los artículos que ya estaban listos. */
+  private async pickupReadyItems(
+    tx: Prisma.TransactionClient,
+    roundId: string,
+  ) {
+    const now = new Date();
+
+    await tx.orderItem.updateMany({
+      where: {
+        orderRoundId: roundId,
+        kitchenStatus: KitchenItemStatus.READY,
+      },
+      data: {
+        kitchenStatus: KitchenItemStatus.PICKED_UP,
+        kitchenPickedUpAt: now,
+      },
+    });
+  }
+
   private async syncRoundFromItems(
     tx: Prisma.TransactionClient,
     roundId: string,
@@ -3720,7 +3896,7 @@ export class OrdersService {
     const [round, items] = await Promise.all([
       tx.orderRound.findUnique({
         where: { id: roundId },
-        select: { id: true, status: true },
+        select: { id: true, status: true, readyAt: true, pickedUpAt: true },
       }),
       tx.orderItem.findMany({
         where: { orderRoundId: roundId },
@@ -3728,6 +3904,7 @@ export class OrdersService {
           kitchenStatus: true,
           kitchenStartedAt: true,
           kitchenReadyAt: true,
+          kitchenPickedUpAt: true,
           kitchenDeliveredAt: true,
         },
       }),
@@ -3748,6 +3925,15 @@ export class OrdersService {
       )
     ) {
       next = OrderRoundStatus.DELIVERED;
+    } else if (
+      active.every((item) =>
+        ([
+          KitchenItemStatus.PICKED_UP,
+          KitchenItemStatus.DELIVERED,
+        ] as KitchenItemStatus[]).includes(item.kitchenStatus),
+      )
+    ) {
+      next = OrderRoundStatus.PICKED_UP;
     } else if (
       active.every((item) =>
         ([
@@ -3775,11 +3961,27 @@ export class OrdersService {
 
     if (round.status === next) return next;
 
+    // Una ronda ya declarada lista (o recogida) no retrocede porque un
+    // artículo pendiente siga en cocina; el tablero la parte en dos tarjetas.
+    if (
+      (round.status === OrderRoundStatus.READY ||
+        round.status === OrderRoundStatus.PICKED_UP) &&
+      (next === OrderRoundStatus.PENDING ||
+        next === OrderRoundStatus.PREPARING ||
+        (round.status === OrderRoundStatus.PICKED_UP &&
+          next === OrderRoundStatus.READY))
+    ) {
+      return round.status;
+    }
+
     const started = items
       .map((item) => item.kitchenStartedAt)
       .filter((value): value is Date => value !== null);
     const ready = items
       .map((item) => item.kitchenReadyAt)
+      .filter((value): value is Date => value !== null);
+    const picked = items
+      .map((item) => item.kitchenPickedUpAt)
       .filter((value): value is Date => value !== null);
     const delivered = items
       .map((item) => item.kitchenDeliveredAt)
@@ -3793,8 +3995,28 @@ export class OrdersService {
         ...(started.length > 0
           ? { startedAt: new Date(Math.min(...started.map((v) => v.getTime()))) }
           : {}),
-        ...(ready.length > 0 && next !== OrderRoundStatus.PENDING
+        ...(ready.length > 0 &&
+        next !== OrderRoundStatus.PENDING &&
+        !round.readyAt
           ? { readyAt: new Date(Math.max(...ready.map((v) => v.getTime()))) }
+          : {}),
+        ...(next === OrderRoundStatus.PICKED_UP
+          ? {
+              pickedUpAt: new Date(
+                picked.length > 0
+                  ? Math.max(...picked.map((v) => v.getTime()))
+                  : now.getTime(),
+              ),
+            }
+          : {}),
+        ...(next === OrderRoundStatus.DELIVERED && !round.pickedUpAt
+          ? {
+              pickedUpAt: new Date(
+                picked.length > 0
+                  ? Math.max(...picked.map((v) => v.getTime()))
+                  : now.getTime(),
+              ),
+            }
           : {}),
         ...(delivered.length > 0 && next === OrderRoundStatus.DELIVERED
           ? {
@@ -4256,6 +4478,7 @@ export class OrdersService {
           select: {
             id: true,
             orderId: true,
+            sentById: true,
             order: {
               select: {
                 tableNumber: true,
@@ -4264,6 +4487,7 @@ export class OrdersService {
                 channel: true,
                 status: true,
                 total: true,
+                userId: true,
               },
             },
           },
@@ -4498,6 +4722,9 @@ export class OrdersService {
       orderId: ticket.orderRound.orderId,
       roundId: ticket.orderRoundId,
       status: result.roundStatus ?? undefined,
+      userId: ticket.orderRound.sentById ?? ticket.orderRound.order.userId,
+      tableNumber: ticket.orderRound.order.tableNumber,
+      notifyReady: result.roundStatus === OrderRoundStatus.READY,
     });
 
     return {
@@ -4904,6 +5131,18 @@ export class OrdersService {
       statuses.every((status) =>
         (
           [
+            KitchenTicketStatus.PICKED_UP,
+            KitchenTicketStatus.DELIVERED,
+            KitchenTicketStatus.CANCELLED,
+          ] as KitchenTicketStatus[]
+        ).includes(status),
+      )
+    ) {
+      next = OrderRoundStatus.PICKED_UP;
+    } else if (
+      statuses.every((status) =>
+        (
+          [
             KitchenTicketStatus.READY,
             KitchenTicketStatus.PICKED_UP,
             KitchenTicketStatus.DELIVERED,
@@ -4932,10 +5171,21 @@ export class OrdersService {
 
     const round = await tx.orderRound.findUnique({
       where: { id: roundId },
-      select: { status: true },
+      select: { status: true, pickedUpAt: true },
     });
 
     if (!round || round.status === next) return next;
+
+    if (
+      (round.status === OrderRoundStatus.READY ||
+        round.status === OrderRoundStatus.PICKED_UP) &&
+      (next === OrderRoundStatus.PENDING ||
+        next === OrderRoundStatus.PREPARING ||
+        (round.status === OrderRoundStatus.PICKED_UP &&
+          next === OrderRoundStatus.READY))
+    ) {
+      return round.status;
+    }
 
     const now = new Date();
 
@@ -4947,11 +5197,13 @@ export class OrdersService {
           ? { startedAt: now }
           : next === OrderRoundStatus.READY
             ? { readyAt: now }
-            : next === OrderRoundStatus.DELIVERED
-              ? { deliveredAt: now }
-              : next === OrderRoundStatus.CANCELLED
-                ? { cancelledAt: now }
-                : {}),
+            : next === OrderRoundStatus.PICKED_UP
+              ? { pickedUpAt: now }
+              : next === OrderRoundStatus.DELIVERED
+                ? { deliveredAt: now, ...(round.pickedUpAt ? {} : { pickedUpAt: now }) }
+                : next === OrderRoundStatus.CANCELLED
+                  ? { cancelledAt: now }
+                  : {}),
       },
     });
 
@@ -5137,6 +5389,7 @@ export class OrdersService {
         channel: true,
         customerName: true,
         branchId: true,
+        userId: true,
         total: true,
         organization: { select: { taxRate: true } },
         branch: { select: { kitchenMode: true } },

@@ -8,10 +8,13 @@ import {
   Patch,
   Post,
   Query,
+  Sse,
   UseGuards,
+  type MessageEvent,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { OrderStatus } from '@prisma/client';
+import { EMPTY, filter, map, type Observable } from 'rxjs';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentBranch } from '../common/decorators/current-branch.decorator';
@@ -19,6 +22,7 @@ import { JwtUser } from '../auth/auth.service';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { OrdersService } from './orders.service';
+import { OrdersEventsService, type OrderEvent } from './orders.events';
 import { RequireFeature } from '../features/require-feature.decorator';
 import {
   CancelOrderDto,
@@ -36,7 +40,40 @@ import {
 @RequireFeature('pos')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class OrdersController {
-  constructor(private readonly orders: OrdersService) {}
+  constructor(
+    private readonly orders: OrdersService,
+    private readonly events: OrdersEventsService,
+  ) {}
+
+  /**
+   * Avisos de pedidos listos para el mesero.
+   *
+   * Reutiliza el mismo canal SSE de la cocina, pero solo emite los cambios que
+   * le importan al POS (rondas o artículos listos) y filtra por organización y
+   * sucursal. El cliente decide si el aviso es suyo comparando `userId` o los
+   * identificadores de las rondas que envió desde ese dispositivo.
+   */
+  @ApiOperation({ summary: 'Avisos de pedidos listos en tiempo real (SSE)' })
+  @Sse('stream')
+  stream(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+  ): Observable<MessageEvent> {
+    if (!user.organizationId) return EMPTY;
+
+    return this.events.stream.pipe(
+      filter(
+        (event: OrderEvent) =>
+          event.organizationId === user.organizationId &&
+          (!branchId || !event.branchId || event.branchId === branchId) &&
+          event.type === 'ROUND_UPDATED' &&
+          event.notifyReady === true,
+      ),
+      map(({ organizationId: _org, branchId: _branch, ...event }) => {
+        return { data: event } as MessageEvent;
+      }),
+    );
+  }
 
   @ApiOperation({ summary: 'Listar cuentas (pedidos) de la organización' })
   @Get()
@@ -180,6 +217,17 @@ export class OrdersController {
     @Param('roundId') roundId: string,
   ) {
     return this.orders.prioritizeRound(user, id, roundId);
+  }
+
+  @ApiOperation({ summary: 'Marcar una ronda recogida desde el POS' })
+  @RequirePermissions('orders:send')
+  @Post(':id/rounds/:roundId/pickup')
+  pickupRound(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Param('roundId') roundId: string,
+  ) {
+    return this.orders.pickupRoundFromPos(user, id, roundId);
   }
 
   @ApiOperation({ summary: 'Entregar una ronda desde el POS' })
