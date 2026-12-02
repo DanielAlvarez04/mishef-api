@@ -1706,35 +1706,13 @@ export class AuthService {
       `Negocio de ${email.split('@')[0]}`;
     let organizationId: string | null = null;
 
-    // Dirección elegida por el negocio. Se valida y reserva aquí para no
-    // descubrir la colisión a mitad de la transacción.
-    let requestedSlug: string | undefined;
-    if (dto.slug !== undefined && dto.slug.trim() !== '') {
-      const candidate = normalizeSlug(dto.slug);
-
-      if (!isValidSlug(candidate)) {
-        throw new BadRequestException(
-          'La dirección del negocio no es válida o está reservada',
-        );
-      }
-
-      const taken = await this.prisma.organization.findUnique({
-        where: { slug: candidate },
-        select: { id: true },
-      });
-
-      if (taken) {
-        throw new ConflictException('Esa dirección de negocio ya está en uso');
-      }
-
-      requestedSlug = candidate;
-    }
-
     const user = await this.prisma.$transaction(async (tx) => {
       const organization = await tx.organization.create({
         data: {
           name: organizationName,
-          slug: requestedSlug ?? buildPendingOrganizationSlug(),
+          // La dirección definitiva se elige y guarda al finalizar el
+          // onboarding. En el registro solo se reserva un placeholder.
+          slug: buildPendingOrganizationSlug(),
           practiceMode: true,
           practiceUntil: new Date(Date.now() + PRACTICE_WINDOW_MS),
         },

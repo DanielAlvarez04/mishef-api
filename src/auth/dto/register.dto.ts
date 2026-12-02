@@ -34,13 +34,4 @@ export class RegisterDto {
   @IsString()
   @MaxLength(2048)
   turnstileToken?: string;
-
-  /**
-   * Dirección del negocio (`micafeteria`). Se convierte en el subdominio
-   * `micafeteria.mishef.co`. Si se omite, se genera una con sufijo aleatorio.
-   */
-  @IsOptional()
-  @IsString()
-  @MaxLength(32)
-  slug?: string;
 }
