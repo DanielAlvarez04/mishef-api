@@ -108,6 +108,7 @@ export class MercadoPagoLinkService {
     const webOrigin = (
       this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
     ).replace(/\/$/, '');
+    const notificationUrl = this.notificationUrl();
 
     const label = order.tableNumber
       ? `Mesa ${order.tableNumber}`
@@ -139,6 +140,7 @@ export class MercadoPagoLinkService {
             failure: `${webOrigin}/pos`,
           },
           auto_return: 'approved',
+          ...(notificationUrl ? { notification_url: notificationUrl } : {}),
           metadata: {
             organizationId,
             orderId,
@@ -269,6 +271,7 @@ export class MercadoPagoLinkService {
     const webOrigin = (
       this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
     ).replace(/\/$/, '');
+    const notificationUrl = this.notificationUrl();
     const label = group.tables.length
       ? `Mesas ${group.tables
           .map((row) => row.table.number)
@@ -299,6 +302,7 @@ export class MercadoPagoLinkService {
             failure: `${webOrigin}/pos`,
           },
           auto_return: 'approved',
+          ...(notificationUrl ? { notification_url: notificationUrl } : {}),
           metadata: {
             organizationId,
             groupId,
@@ -661,6 +665,24 @@ export class MercadoPagoLinkService {
         });
       }
     }
+  }
+
+  /**
+   * URL pública que recibe las notificaciones de pago de Checkout Pro.
+   *
+   * Mercado Pago exige HTTPS en producción, así que en local no se envía
+   * `notification_url` y se usa el webhook configurado en el panel de la
+   * aplicación. `MP_NOTIFICATION_URL` permite apuntar a un túnel durante las
+   * pruebas del desafío.
+   */
+  private notificationUrl(): string | null {
+    const configured = this.config.get<string>('MP_NOTIFICATION_URL')?.trim();
+    if (configured) return configured;
+
+    const apiOrigin = this.config.get<string>('API_PUBLIC_ORIGIN')?.trim();
+    if (!apiOrigin || !/^https:\/\//i.test(apiOrigin)) return null;
+
+    return `${apiOrigin.replace(/\/$/, '')}/v1/webhooks/mercadopago`;
   }
 
   private async expireStaleLinks(organizationId: string, orderId: string) {
