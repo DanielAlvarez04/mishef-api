@@ -83,6 +83,77 @@ describe('DashboardService — fuga interna', () => {
     });
   });
 
+  it('no cuenta las propinas como pago de la cuenta', async () => {
+    const { service, prisma } = build();
+
+    prisma.order.findMany.mockResolvedValue([
+      order({
+        id: 'o-tip',
+        total: 116,
+        subtotal: 100,
+        taxTotal: 16,
+        payments: [
+          { amount: 116, tipAmount: 20, status: 'CONFIRMED' },
+        ],
+      }),
+    ]);
+
+    const result = await service.leakageReport('org1', 30);
+
+    expect(result.summary?.ordersWithoutPayment).toBe(0);
+    expect(result.summary?.missingAmount).toBe(0);
+    expect(result.ordersWithoutPayment).toEqual([]);
+  });
+
+  it('detecta el faltante real aunque la cuenta tenga propina', async () => {
+    const { service, prisma } = build();
+
+    prisma.order.findMany.mockResolvedValue([
+      order({
+        id: 'o-tip-missing',
+        total: 200,
+        subtotal: 172.41,
+        taxTotal: 27.59,
+        payments: [
+          { amount: 150, tipAmount: 20, status: 'CONFIRMED' },
+        ],
+      }),
+    ]);
+
+    const result = await service.leakageReport('org1', 30);
+
+    expect(result.summary?.ordersWithoutPayment).toBe(1);
+    expect(result.summary?.missingAmount).toBe(50);
+    expect(result.ordersWithoutPayment[0]).toMatchObject({
+      id: 'o-tip-missing',
+      total: 200,
+      paid: 150,
+      missing: 50,
+    });
+  });
+
+  it('omite los pagos de más de la señal de pago incompleto', async () => {
+    const { service, prisma } = build();
+
+    prisma.order.findMany.mockResolvedValue([
+      order({
+        id: 'o-overpaid',
+        total: 100,
+        subtotal: 86.21,
+        taxTotal: 13.79,
+        payments: [
+          { amount: 120, tipAmount: 0, status: 'CONFIRMED' },
+        ],
+      }),
+    ]);
+
+    const result = await service.leakageReport('org1', 30);
+
+    expect(result.summary?.ordersWithoutPayment).toBe(0);
+    expect(result.summary?.missingAmount).toBe(0);
+    expect(result.ordersWithoutPayment).toEqual([]);
+  });
+
   it('detecta cuentas cuyo total no coincide con sus conceptos', async () => {
     const { service, prisma } = build();
 

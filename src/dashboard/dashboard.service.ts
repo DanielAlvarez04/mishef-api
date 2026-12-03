@@ -379,7 +379,7 @@ export class DashboardService {
           createdAt: true,
           updatedAt: true,
           payments: {
-            select: { amount: true, tipAmount: true, status: true },
+            select: { amount: true, status: true },
           },
         },
         orderBy: { createdAt: 'desc' },
@@ -448,13 +448,11 @@ export class DashboardService {
     }> = [];
 
     for (const order of orders) {
+      // Solo el importe de la cuenta. La propina es un cobro aparte para el
+      // personal y no reduce el saldo del pedido.
       const paid = order.payments
         .filter((payment) => payment.status === PaymentStatus.CONFIRMED)
-        .reduce(
-          (sum, payment) =>
-            sum + Number(payment.amount) + Number(payment.tipAmount),
-          0,
-        );
+        .reduce((sum, payment) => sum + Number(payment.amount), 0);
 
       if (order.userId) {
         const entry = userEntry(order.userId);
@@ -473,8 +471,9 @@ export class DashboardService {
       const expected = Number(order.subtotal) + Number(order.taxTotal);
       const missing = round2(total - paid);
 
-      // Cuenta cerrada sin el pago completo (o pagada de más).
-      if (Math.abs(missing) > 0.01) {
+      // Cuenta cerrada con faltante real. Un pago de más no es una fuga y se
+      // omite de esta señal.
+      if (missing > 0.01) {
         ordersWithoutPayment.push({
           id: order.id,
           userId: order.userId,
