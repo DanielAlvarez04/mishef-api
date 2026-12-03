@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  Prisma,
   DiningTableShape,
   OrderGroupStatus,
   OrderRoundStatus,
@@ -26,6 +27,7 @@ import {
   ReorderDiningZonesDto,
   UpdateDiningLayoutDto,
   UpdateDiningZoneDto,
+  UpdateOnboardingSalonDto,
 } from './dto/dining-zone.dto';
 
 /** Estados de cocina que mantienen una mesa «en preparación». */
@@ -168,6 +170,347 @@ export class DiningTablesService {
       isActive: zone.isActive,
       tableCount: zone._count.tables,
     }));
+  }
+
+  /**
+   * Sincroniza el salón del onboarding con una sucursal existente.
+   *
+   * Mantiene las mesas que ya existen y solo crea/elimina las necesarias para
+   * llegar a la cantidad indicada. Si una mesa a eliminar tiene una cuenta
+   * abierta, un grupo activo o una reserva pendiente, no se guarda nada.
+   */
+  async syncOnboardingSalon(
+    organizationId: string | null,
+    branchId: string | null,
+    dto: UpdateOnboardingSalonDto,
+  ) {
+    if (!organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const scopedBranchId = this.requireBranch(branchId);
+    const zones = this.normalizeOnboardingZones(dto.zones);
+
+    return this.prisma.$transaction(async (tx) => {
+      const existingZones = await tx.diningZone.findMany({
+        where: { organizationId, branchId: scopedBranchId },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        select: {
+          id: true,
+          name: true,
+          sortOrder: true,
+          canvasWidth: true,
+          canvasHeight: true,
+          tables: {
+            select: { id: true, number: true, sortOrder: true },
+            orderBy: [{ sortOrder: 'desc' }, { number: 'desc' }],
+          },
+        },
+      });
+      const existingById = new Map(
+        existingZones.map((zone) => [zone.id, zone]),
+      );
+      const payloadIds = new Set(
+        zones
+          .map((zone) => zone.id)
+          .filter((id): id is string => Boolean(id)),
+      );
+
+      for (const zone of zones) {
+        if (zone.id && !existingById.has(zone.id)) {
+          throw new BadRequestException(
+            'Una de las zonas ya no existe; recarga el onboarding',
+          );
+        }
+      }
+
+      const removedZones = existingZones.filter(
+        (zone) => !payloadIds.has(zone.id),
+      );
+      const tablesToDelete: Array<{
+        id: string;
+        number: string;
+        zoneName: string;
+      }> = [];
+      const deletedByZone = new Map<string, number>();
+
+      for (const zone of removedZones) {
+        for (const table of zone.tables) {
+          tablesToDelete.push({
+            id: table.id,
+            number: table.number,
+            zoneName: zone.name,
+          });
+        }
+        deletedByZone.set(zone.id, zone.tables.length);
+      }
+
+      for (const zone of zones) {
+        if (!zone.id) continue;
+
+        const current = existingById.get(zone.id);
+        if (!current || current.tables.length <= zone.tables) continue;
+
+        const removeCount = current.tables.length - zone.tables;
+        for (const table of current.tables.slice(0, removeCount)) {
+          tablesToDelete.push({
+            id: table.id,
+            number: table.number,
+            zoneName: current.name,
+          });
+        }
+        deletedByZone.set(zone.id, removeCount);
+      }
+
+      await this.assertOnboardingTablesRemovable(tx, tablesToDelete);
+
+      if (tablesToDelete.length > 0) {
+        const ids = tablesToDelete.map((table) => table.id);
+
+        await tx.orderTable.deleteMany({ where: { tableId: { in: ids } } });
+        await tx.diningTable.deleteMany({ where: { id: { in: ids } } });
+      }
+
+      if (removedZones.length > 0) {
+        await tx.diningZone.deleteMany({
+          where: { id: { in: removedZones.map((zone) => zone.id) } },
+        });
+      }
+
+      const usedNumbers = new Set(
+        (
+          await tx.diningTable.findMany({
+            where: { organizationId, branchId: scopedBranchId },
+            select: { number: true },
+          })
+        ).map((table) => table.number),
+      );
+      let nextNumber = 1;
+      const allocateNumber = () => {
+        while (usedNumbers.has(String(nextNumber))) nextNumber += 1;
+
+        const number = String(nextNumber);
+        usedNumbers.add(number);
+        nextNumber += 1;
+        return number;
+      };
+
+      for (const [zoneIndex, zone] of zones.entries()) {
+        const current = zone.id ? existingById.get(zone.id) : null;
+        let zoneId = current?.id ?? '';
+        let canvasWidth = current?.canvasWidth ?? 1000;
+        let canvasHeight = current?.canvasHeight ?? 600;
+
+        if (current) {
+          const data: { name?: string; sortOrder?: number } = {};
+
+          if (current.name !== zone.name) data.name = zone.name;
+          if (current.sortOrder !== zoneIndex) data.sortOrder = zoneIndex;
+
+          if (Object.keys(data).length > 0) {
+            await tx.diningZone.update({
+              where: { id: current.id },
+              data,
+            });
+          }
+        } else {
+          const created = await tx.diningZone.create({
+            data: {
+              organizationId,
+              branchId: scopedBranchId,
+              name: zone.name,
+              sortOrder: zoneIndex,
+              canvasWidth,
+              canvasHeight,
+            },
+          });
+
+          zoneId = created.id;
+        }
+
+        const remaining = current
+          ? current.tables.length - (deletedByZone.get(current.id) ?? 0)
+          : 0;
+        const toCreate = Math.max(0, zone.tables - remaining);
+
+        if (toCreate > 0) {
+          await this.createOnboardingTables(tx, {
+            organizationId,
+            branchId: scopedBranchId,
+            zoneId,
+            canvasWidth,
+            canvasHeight,
+            totalTables: zone.tables,
+            startIndex: remaining,
+            count: toCreate,
+            allocateNumber,
+          });
+        }
+      }
+
+      const synced = await tx.diningZone.findMany({
+        where: { organizationId, branchId: scopedBranchId },
+        orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        include: { _count: { select: { tables: true } } },
+      });
+
+      return {
+        zones: synced.map((zone) => ({
+          id: zone.id,
+          name: zone.name,
+          tables: zone._count.tables,
+        })),
+      };
+    });
+  }
+
+  private normalizeOnboardingZones(zones: UpdateOnboardingSalonDto['zones']) {
+    const seenNames = new Set<string>();
+    const seenIds = new Set<string>();
+
+    return zones.map((zone) => {
+      const name = zone.name.trim();
+      const key = name.toLocaleLowerCase('es');
+      const id = zone.id?.trim() || undefined;
+
+      if (!name) {
+        throw new BadRequestException('Cada zona necesita un nombre');
+      }
+
+      if (seenNames.has(key)) {
+        throw new BadRequestException(
+          'Hay zonas con el mismo nombre; usa nombres distintos',
+        );
+      }
+
+      if (id && seenIds.has(id)) {
+        throw new BadRequestException('Hay una zona repetida');
+      }
+
+      seenNames.add(key);
+      if (id) seenIds.add(id);
+
+      return {
+        id,
+        name,
+        tables: clamp(Math.round(zone.tables), 1, 100),
+      };
+    });
+  }
+
+  private async assertOnboardingTablesRemovable(
+    tx: Prisma.TransactionClient,
+    tables: Array<{ id: string; number: string; zoneName: string }>,
+  ) {
+    if (tables.length === 0) return;
+
+    const ids = tables.map((table) => table.id);
+    const [openOrders, activeGroups, pendingReservations] = await Promise.all([
+      tx.orderTable.findMany({
+        where: {
+          tableId: { in: ids },
+          order: { status: OrderStatus.OPEN },
+        },
+        select: { tableId: true },
+      }),
+      tx.orderGroupTable.findMany({
+        where: {
+          tableId: { in: ids },
+          leftAt: null,
+          group: { status: OrderGroupStatus.OPEN },
+        },
+        select: { tableId: true },
+      }),
+      tx.tableReservation.findMany({
+        where: {
+          tableId: { in: ids },
+          status: {
+            in: [TableReservationStatus.PENDING, TableReservationStatus.SEATED],
+          },
+        },
+        select: { tableId: true },
+      }),
+    ]);
+
+    const blocked = new Set([
+      ...openOrders.map((row) => row.tableId),
+      ...activeGroups.map((row) => row.tableId),
+      ...pendingReservations.map((row) => row.tableId),
+    ]);
+
+    if (blocked.size === 0) return;
+
+    const labels = tables
+      .filter((table) => blocked.has(table.id))
+      .map((table) => `mesa ${table.number} (${table.zoneName})`);
+
+    throw new ConflictException(
+      `No se puede reducir el salón: ${labels.join(
+        ', ',
+      )} tiene cuentas abiertas, grupos activos o reservas pendientes.`,
+    );
+  }
+
+  private async createOnboardingTables(
+    tx: Prisma.TransactionClient,
+    options: {
+      organizationId: string;
+      branchId: string;
+      zoneId: string;
+      canvasWidth: number;
+      canvasHeight: number;
+      totalTables: number;
+      startIndex: number;
+      count: number;
+      allocateNumber: () => string;
+    },
+  ) {
+    const {
+      organizationId,
+      branchId,
+      zoneId,
+      canvasWidth,
+      canvasHeight,
+      totalTables,
+      startIndex,
+      count,
+      allocateNumber,
+    } = options;
+    const columns = Math.min(
+      10,
+      Math.max(
+        4,
+        Math.ceil(Math.sqrt(totalTables * (canvasWidth / canvasHeight))),
+      ),
+    );
+    const rows = Math.ceil(totalTables / columns);
+    const cellWidth = canvasWidth / columns;
+    const cellHeight = canvasHeight / rows;
+    const size = Math.max(
+      24,
+      Math.min(64, Math.floor(Math.min(cellWidth, cellHeight) * 0.45)),
+    );
+
+    for (let index = startIndex; index < startIndex + count; index += 1) {
+      const column = index % columns;
+      const row = Math.floor(index / columns);
+
+      await tx.diningTable.create({
+        data: {
+          organizationId,
+          branchId,
+          zoneId,
+          number: allocateNumber(),
+          shape: DiningTableShape.SQUARE,
+          seats: 4,
+          width: size,
+          height: size,
+          posX: Math.round((column + 0.5) * cellWidth - size / 2),
+          posY: Math.round((row + 0.5) * cellHeight - size / 2),
+          sortOrder: index,
+        },
+      });
+    }
   }
 
   async createZone(

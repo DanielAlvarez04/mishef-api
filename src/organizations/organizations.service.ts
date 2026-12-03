@@ -101,7 +101,7 @@ export class OrganizationsService {
       latitude: organization.latitude?.toString() ?? null,
       longitude: organization.longitude?.toString() ?? null,
       isActive: organization.isActive,
-      useCoreSuggestions: organization.useCoreSuggestions ?? true,
+      useCoreSuggestions: organization.useCoreSuggestions ?? false,
       practiceMode: organization.practiceMode,
       practiceUntil: organization.practiceUntil?.toISOString() ?? null,
       practiceActive:
@@ -1077,7 +1077,7 @@ export class OrganizationsService {
 
     if (
       dto.useCoreSuggestions !== undefined &&
-      dto.useCoreSuggestions !== (current.useCoreSuggestions ?? true)
+      dto.useCoreSuggestions !== (current.useCoreSuggestions ?? false)
     ) {
       data.useCoreSuggestions = dto.useCoreSuggestions;
     }
@@ -1128,7 +1128,7 @@ export class OrganizationsService {
       serviceTypes: organization.serviceTypes,
       goals: organization.goals,
       hasBranches: organization.hasBranches,
-      useCoreSuggestions: organization.useCoreSuggestions ?? true,
+      useCoreSuggestions: organization.useCoreSuggestions ?? false,
       practiceMode: organization.practiceMode,
       practiceUntil: organization.practiceUntil?.toISOString() ?? null,
       practiceActive:

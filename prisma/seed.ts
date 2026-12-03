@@ -63,7 +63,12 @@ async function main() {
     const org = await prisma.organization.upsert({
       where: { slug: ORG_SLUG },
       update: { name: ORG_NAME, isActive: true },
-      create: { name: ORG_NAME, slug: ORG_SLUG },
+      create: {
+        name: ORG_NAME,
+        slug: ORG_SLUG,
+        useCoreIngredientCategories: false,
+        useCoreSuggestions: false,
+      },
     });
 
     // 2. Usuario — el hash se re-restablece en cada ejecución

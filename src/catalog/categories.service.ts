@@ -101,6 +101,34 @@ export class CategoriesService {
     const name = dto.name.trim();
     const kind = dto.kind ?? CategoryKind.ARTICLE;
 
+    // Una categoría propia desactivada no debe bloquear la creación de otra
+    // con el mismo nombre (el índice único no distingue isActive). Al volver a
+    // crearla, reutilizamos la fila y la reactivamos.
+    const inactive = organizationId
+      ? await this.prisma.category.findFirst({
+          where: {
+            organizationId,
+            kind,
+            name: { equals: name, mode: 'insensitive' },
+          },
+          select: { id: true, isCore: true, isActive: true },
+        })
+      : null;
+
+    if (inactive && !inactive.isCore && !inactive.isActive) {
+      await this.assertNameAvailable(organizationId, kind, name, inactive.id);
+
+      return this.prisma.category.update({
+        where: { id: inactive.id },
+        data: {
+          name,
+          description: normalizeOptional(dto.description),
+          color: normalizeOptional(dto.color),
+          isActive: true,
+        },
+      });
+    }
+
     await this.assertNameAvailable(organizationId, kind, name);
 
     return this.prisma.category.create({

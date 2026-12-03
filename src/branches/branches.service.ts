@@ -152,6 +152,11 @@ export class BranchesService {
       if (dto.isActive && !branch.isActive) {
         await this.assertWithinLimit(orgId, branch.id);
       }
+
+      if (!dto.isActive && branch.isActive) {
+        await this.assertCanDeactivate(orgId, branch);
+      }
+
       data.isActive = dto.isActive;
     }
 
@@ -187,6 +192,8 @@ export class BranchesService {
   async deactivate(organizationId: string | null, id: string) {
     const orgId = this.requireOrganization(organizationId);
     const branch = await this.getBranch(orgId, id);
+
+    await this.assertCanDeactivate(orgId, branch);
 
     const updated = await this.prisma.branch.update({
       where: { id: branch.id },
@@ -226,6 +233,27 @@ export class BranchesService {
     }
 
     return branch;
+  }
+
+  private async assertCanDeactivate(
+    organizationId: string,
+    branch: { id: string; isActive: boolean },
+  ) {
+    if (!branch.isActive) return;
+
+    const activeOthers = await this.prisma.branch.count({
+      where: {
+        organizationId,
+        isActive: true,
+        id: { not: branch.id },
+      },
+    });
+
+    if (activeOthers === 0) {
+      throw new BadRequestException(
+        'Debe quedar al menos una sucursal activa. Activa otra antes de desactivar esta.',
+      );
+    }
   }
 
   private async assertWithinLimit(organizationId: string, exceptId?: string) {

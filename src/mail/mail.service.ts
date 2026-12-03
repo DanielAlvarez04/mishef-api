@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { resolveMailBrand, type MailBrand } from './mail.brand';
+
 export interface MailMessage {
   to: string;
   subject: string;
@@ -31,8 +33,12 @@ function isDeliverableAddress(address: string): boolean {
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
+  /** Marca de la plataforma usada en asuntos, plantillas y remitente. */
+  readonly brand: MailBrand;
 
-  constructor(private readonly config: ConfigService) {}
+  constructor(private readonly config: ConfigService) {
+    this.brand = resolveMailBrand(config);
+  }
 
   async send(message: MailMessage): Promise<void> {
     const apiKey = this.config.get<string>('RESEND_API_KEY');
@@ -56,15 +62,18 @@ export class MailService {
       return;
     }
 
-    const from =
+    const fromAddress =
       this.config.get<string>('RESEND_FROM_EMAIL') ??
-      'no-reply@naranjapimienta.local';
+      'no-reply@mishef.local';
+    const from = fromAddress.includes('<')
+      ? fromAddress
+      : `${this.brand.name} <${fromAddress}>`;
 
     // En desarrollo no gastamos llamadas a Resend con remitentes imposibles
     // (`.local`, `.test`): el correo ya está en el buzón de desarrollo.
-    if (!isProduction && !isDeliverableAddress(from)) {
+    if (!isProduction && !isDeliverableAddress(fromAddress)) {
       this.logger.warn(
-        `[dev] RESEND_FROM_EMAIL="${from}" no es un dominio verificable; el correo queda en .mail-outbox`,
+        `[dev] RESEND_FROM_EMAIL="${fromAddress}" no es un dominio verificable; el correo queda en .mail-outbox`,
       );
       return;
     }

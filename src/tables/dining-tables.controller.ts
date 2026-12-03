@@ -27,6 +27,7 @@ import {
   ReorderDiningZonesDto,
   UpdateDiningLayoutDto,
   UpdateDiningZoneDto,
+  UpdateOnboardingSalonDto,
 } from './dto/dining-zone.dto';
 import { DiningTablesService } from './dining-tables.service';
 
@@ -111,6 +112,21 @@ export class DiningTablesController {
     @Body() dto: UpdateDiningLayoutDto,
   ) {
     return this.tables.saveLayout(user.organizationId, branchId, dto);
+  }
+
+  @ApiOperation({ summary: 'Sincronizar el salón del onboarding' })
+  @RequirePermissions('organization:manage')
+  @Post('onboarding')
+  syncOnboarding(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: UpdateOnboardingSalonDto,
+  ) {
+    return this.tables.syncOnboardingSalon(
+      user.organizationId,
+      branchId,
+      dto,
+    );
   }
 
   @ApiOperation({ summary: 'Crear una mesa' })

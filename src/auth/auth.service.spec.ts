@@ -83,7 +83,10 @@ function createMocks() {
     },
   } as unknown as ConfigService;
 
-  const mail = { send: jest.fn().mockResolvedValue(undefined) };
+  const mail = {
+    send: jest.fn().mockResolvedValue(undefined),
+    brand: { name: 'Mishef', color: '#085C81' },
+  };
 
   const service = new AuthService(
     prisma as unknown as PrismaService,

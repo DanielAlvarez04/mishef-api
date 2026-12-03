@@ -280,7 +280,7 @@ export class AuthService {
 
       await this.mail.send({
         to: membership.user.email,
-        ...twoFactorEmail(challenge.code, 'LOGIN'),
+        ...twoFactorEmail(this.mail.brand, challenge.code, 'LOGIN'),
       });
 
       return {
@@ -637,7 +637,7 @@ export class AuthService {
 
       await this.mail.send({
         to: user.email,
-        ...twoFactorEmail(challenge.code, 'LOGIN'),
+        ...twoFactorEmail(this.mail.brand, challenge.code, 'LOGIN'),
       });
 
       return {
@@ -683,6 +683,11 @@ export class AuthService {
             slug: buildPendingOrganizationSlug(),
             practiceMode: true,
             practiceUntil: new Date(Date.now() + PRACTICE_WINDOW_MS),
+            useCoreCategories: false,
+            useCoreRecipeCategories: false,
+            useCoreOptionGroups: false,
+            useCoreIngredientCategories: false,
+            useCoreSuggestions: false,
           },
         });
         organizationId = organization.id;
@@ -1715,6 +1720,11 @@ export class AuthService {
           slug: buildPendingOrganizationSlug(),
           practiceMode: true,
           practiceUntil: new Date(Date.now() + PRACTICE_WINDOW_MS),
+          useCoreCategories: false,
+          useCoreRecipeCategories: false,
+          useCoreOptionGroups: false,
+          useCoreIngredientCategories: false,
+          useCoreSuggestions: false,
         },
       });
       organizationId = organization.id;
@@ -1830,14 +1840,14 @@ export class AuthService {
     });
 
     try {
+      const token = `${id}.${secret}`;
+
       await this.mail.send({
         to: user.email,
         ...passwordResetEmail(
-          `${id}.${secret}`,
+          this.mail.brand,
           PASSWORD_RESET_TTL_MS / 60_000,
-          this.webUrl(
-            `/reset-password?token=${encodeURIComponent(`${id}.${secret}`)}`,
-          ),
+          this.webUrl(`/reset-password?token=${encodeURIComponent(token)}`),
         ),
       });
     } catch (error) {
@@ -1973,7 +1983,7 @@ export class AuthService {
 
     await this.mail.send({
       to: user.email,
-      ...twoFactorEmail(challenge.code, 'ENABLE'),
+      ...twoFactorEmail(this.mail.brand, challenge.code, 'ENABLE'),
     });
 
     return { challengeId: challenge.id };
@@ -2193,7 +2203,7 @@ export class AuthService {
       try {
         await this.mail.send({
           to: user.email,
-          ...loginAlertEmail({ ip, userAgent }),
+          ...loginAlertEmail(this.mail.brand, { ip, userAgent }),
         });
       } catch (error) {
         this.logger.warn(
@@ -2326,13 +2336,13 @@ export class AuthService {
     });
 
     try {
+      const token = `${id}.${secret}`;
+
       await this.mail.send({
         to: email,
         ...verificationEmail(
-          `${id}.${secret}`,
-          this.webUrl(
-            `/verify-email?token=${encodeURIComponent(`${id}.${secret}`)}`,
-          ),
+          this.mail.brand,
+          this.webUrl(`/verify-email?token=${encodeURIComponent(token)}`),
         ),
       });
     } catch (error) {
@@ -2454,7 +2464,7 @@ export class AuthService {
     try {
       await this.mail.send({
         to: user.email,
-        ...passwordChangedEmail(),
+        ...passwordChangedEmail(this.mail.brand),
       });
     } catch (error) {
       this.logger.error(

@@ -262,6 +262,8 @@ async function main() {
       slug: SLUG,
       practiceMode: false,
       featureOverrides,
+      useCoreIngredientCategories: false,
+      useCoreSuggestions: false,
     },
     update: {
       name: NAME,

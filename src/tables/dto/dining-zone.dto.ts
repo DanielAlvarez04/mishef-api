@@ -87,6 +87,33 @@ export class ReorderDiningZonesDto {
   ids!: string[];
 }
 
+export class OnboardingSalonZoneDto {
+  /** Id de una zona existente; ausente en zonas nuevas. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  id?: string;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(40)
+  name!: string;
+
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  tables!: number;
+}
+
+export class UpdateOnboardingSalonDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(10)
+  @ValidateNested({ each: true })
+  @Type(() => OnboardingSalonZoneDto)
+  zones!: OnboardingSalonZoneDto[];
+}
+
 export class DiningLayoutItemDto {
   @IsString()
   id!: string;

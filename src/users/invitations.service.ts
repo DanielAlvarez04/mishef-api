@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import { Role } from '@prisma/client';
 import { hash } from 'argon2';
 import { createHash, randomBytes } from 'node:crypto';
+import { invitationEmail } from '../mail/mail.templates';
 import { MailService } from '../mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { AcceptInvitationDto } from './dto/accept-invitation.dto';
@@ -18,7 +19,8 @@ import {
   usernameCandidates,
 } from '../common/usernames';
 
-const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const INVITATION_TTL_DAYS = 7;
+const INVITATION_TTL_MS = INVITATION_TTL_DAYS * 24 * 60 * 60 * 1000;
 
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -157,42 +159,16 @@ export class InvitationsService {
     });
 
     const link = this.link(token);
-    const accent = organization.brandColor ?? '#e2703a';
 
     await this.mail.send({
       to: email,
-      subject: `${organization.name} te invitó a Mishef`,
-      text: [
-        `${organization.name} te invitó a su equipo en Mishef.`,
-        '',
-        `Tu usuario será: ${effectiveUsername}`,
-        `Acepta la invitación aquí: ${link}`,
-        '',
-        'El enlace caduca en 7 días.',
-      ].join('\n'),
-      html: `
-        <div style="font-family:system-ui,sans-serif;max-width:520px">
-          <h2 style="margin:0 0 12px">Te invitaron a ${organization.name}</h2>
-          <p style="color:#444;line-height:1.6">
-            ${organization.name} te agregó a su equipo en Mishef, el punto de
-            venta para cafeterías y restaurantes.
-          </p>
-          <p style="color:#444;line-height:1.6">
-            Tu usuario será <strong>${effectiveUsername}</strong>. Podrás
-            elegir tu contraseña al aceptar.
-          </p>
-          <p style="margin:24px 0">
-            <a href="${link}"
-               style="background:${accent};color:#fff;padding:12px 20px;border-radius:8px;text-decoration:none;font-weight:600">
-              Aceptar invitación
-            </a>
-          </p>
-          <p style="color:#888;font-size:13px">
-            El enlace caduca en 7 días. Si no esperabas esta invitación, ignora
-            este correo.
-          </p>
-        </div>
-      `,
+      ...invitationEmail(this.mail.brand, {
+        organizationName: organization.name,
+        username: effectiveUsername,
+        url: link,
+        expiresInDays: INVITATION_TTL_DAYS,
+        accentColor: organization.brandColor,
+      }),
     });
 
     return { ...invitation, link };
