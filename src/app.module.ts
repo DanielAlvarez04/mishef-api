@@ -38,6 +38,7 @@ import { TenantScopeInterceptor } from './auth/tenant-scope.interceptor';
 import { FiscalModule } from './fiscal/fiscal.module';
 import { MediaModule } from './media/media.module';
 import { ReceiptsModule } from './receipts/receipts.module';
+import { ImageServiceModule } from './image-service/image-service.module';
 
 @Module({
   imports: [
@@ -75,6 +76,7 @@ import { ReceiptsModule } from './receipts/receipts.module';
     FeaturesModule,
     MediaModule,
     ReceiptsModule,
+    ImageServiceModule,
     FiscalModule,
     HealthModule,
   ],

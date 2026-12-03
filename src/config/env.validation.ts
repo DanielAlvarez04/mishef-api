@@ -76,6 +76,19 @@ export function validateEnv(
     }
   }
 
+  // Servicio interno de imágenes (Museum of Moments). Es opcional: si no está
+  // configurado, la ruta responde 503 en vez de quedar abierta. Cuando existe,
+  // se exige un token largo para que no se pueda adivinar.
+  if (config.IMAGE_SERVICE_TOKEN) {
+    const token = String(config.IMAGE_SERVICE_TOKEN).trim();
+
+    if (token.length < 32) {
+      throw new Error(
+        'IMAGE_SERVICE_TOKEN debe tener al menos 32 caracteres',
+      );
+    }
+  }
+
   if (isProduction) {
     for (const key of ['JWT_ACCESS_SECRET', 'JWT_REFRESH_SECRET'] as const) {
       const value = String(config[key]);
