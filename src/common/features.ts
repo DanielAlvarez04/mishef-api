@@ -85,27 +85,6 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     default: true,
   },
   {
-    key: "reports.food-cost",
-    label: "Food cost",
-    group: "application",
-    path: "/reports/food-cost",
-    default: true,
-  },
-  {
-    key: "reports.leakage",
-    label: "Fuga interna",
-    group: "application",
-    path: "/reports/leakage",
-    default: true,
-  },
-  {
-    key: "reports.benchmark",
-    label: "Benchmark",
-    group: "application",
-    path: "/reports/benchmark",
-    default: true,
-  },
-  {
     key: "attendance",
     label: "Asistencia",
     group: "application",
@@ -187,9 +166,6 @@ export const FEATURE_KEYS = new Set(FEATURE_CATALOG.map((feature) => feature.key
 export const FEATURE_PARENTS: Record<string, string> = {
   'pos.payments': 'pos',
   'catalog.ai': 'catalog',
-  'reports.food-cost': 'reports',
-  'reports.leakage': 'reports',
-  'reports.benchmark': 'reports',
   'purchases.suggestions': 'purchases',
   'intel.notifications': 'intel',
   'intel.anomalies': 'intel',
@@ -231,9 +207,6 @@ export function featureForPath(path: string): string | null {
  * `/orders/:id/payments`.
  */
 const API_FEATURE_PATHS: Array<[string, string]> = [
-  ["/reports/benchmark", "reports.benchmark"],
-  ["/reports/leakage", "reports.leakage"],
-  ["/reports/food-cost", "reports.food-cost"],
   ["/reports", "reports"],
   ["/purchases", "purchases"],
   ["/suppliers", "suppliers"],
