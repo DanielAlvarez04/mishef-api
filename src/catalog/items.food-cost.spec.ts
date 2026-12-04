@@ -16,6 +16,7 @@ function build() {
     quantities,
     catalogEntries,
     { releaseImage: jest.fn() } as never,
+    { syncItem: jest.fn() } as never,
   );
 
   return { service, prisma };
@@ -61,6 +62,34 @@ describe('ItemsService — food cost', () => {
     expect(result.items[0].margin).toBe(87);
     expect(result.items[0].aboveTarget).toBe(false);
     expect(result.summary?.averageFoodCostPct).toBe(0.13);
+  });
+
+  it('usa el costo manual cuando el artículo no tiene receta', async () => {
+    const { service, prisma } = build();
+
+    prisma.item.findMany.mockResolvedValue([
+      {
+        id: 'i-manual',
+        name: 'Agua embotellada',
+        price: 20,
+        manualCost: 8,
+        taxRate: 0,
+        isCombo: false,
+        recipes: [],
+      },
+    ]);
+
+    const result = await service.foodCost('org1');
+
+    expect(result.items[0]).toMatchObject({
+      id: 'i-manual',
+      cost: 8,
+      hasRecipe: false,
+      complete: true,
+      foodCostPct: 0.4,
+    });
+    expect(result.summary?.withoutRecipe).toBe(1);
+    expect(result.summary?.averageFoodCostPct).toBe(0.4);
   });
 
   it('marca el artículo cuando supera el objetivo de food cost', async () => {

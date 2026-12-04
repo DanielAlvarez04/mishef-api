@@ -274,6 +274,12 @@ export class CreateItemDto {
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   price!: number;
+
+  /** Costo manual cuando el artículo no tiene receta. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  manualCost?: number | null;
   /** Tasa de IVA como fracción (0.16 = 16 %). Nunca se asume una por defecto. */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 4 })
@@ -380,6 +386,12 @@ export class UpdateItemDto {
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   price?: number;
+
+  /** Costo manual cuando el artículo no tiene receta. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  manualCost?: number | null;
 
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 4 })

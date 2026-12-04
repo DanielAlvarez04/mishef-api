@@ -248,6 +248,18 @@ export class MediaService {
       return 0;
     }
 
+    if (dto.entityType === 'INGREDIENT_PRESENTATION') {
+      const presentation = await this.prisma.ingredientPresentation.findFirst({
+        where: { id: dto.entityId, organizationId },
+        select: { id: true },
+      });
+
+      if (!presentation) {
+        throw new NotFoundException('Presentación del insumo no encontrada');
+      }
+      return 0;
+    }
+
     const menu = await this.prisma.menu.findFirst({
       where: { id: dto.entityId, organizationId },
       select: { id: true },

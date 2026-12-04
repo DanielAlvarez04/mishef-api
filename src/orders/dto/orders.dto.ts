@@ -41,6 +41,12 @@ export class RoundItemOptionDto {
   @IsString()
   @MaxLength(40)
   itemOptionValueId!: string;
+
+  /** Componente del combo al que pertenece la opción. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  comboComponentId?: string;
 }
 
 /** Línea de una ronda: producto + variante + opciones + extras + exclusiones. */

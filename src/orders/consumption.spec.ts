@@ -155,4 +155,84 @@ describe('consumptionForItem — alcance por presentación', () => {
       'oat-milk': '80',
     });
   });
+
+  it('limita los efectos de una opción al componente del combo', () => {
+    const item = baseItem({
+      itemVariantId: null,
+      options: [
+        {
+          comboComponentId: 'component-coffee',
+          itemOptionValue: {
+            scaleFactor: d(1),
+            effects: [
+              {
+                action: OptionEffectAction.REPLACE,
+                recipeIngredientId: null,
+                replacesIngredientId: 'milk',
+                ingredientId: 'oat-milk',
+                quantity: d(100),
+              },
+            ],
+          },
+        },
+      ],
+      item: {
+        isCombo: true,
+        variants: [],
+        recipes: [],
+        extras: [],
+        comboComponents: [
+          {
+            id: 'component-coffee',
+            componentVariantId: null,
+            quantity: 1,
+            variant: null,
+            componentItem: {
+              recipes: [
+                {
+                  variantId: null,
+                  ingredients: [
+                    {
+                      id: 'coffee-milk',
+                      ingredientId: 'milk',
+                      variantId: null,
+                      quantity: d(100),
+                      options: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+          {
+            id: 'component-sandwich',
+            componentVariantId: null,
+            quantity: 1,
+            variant: null,
+            componentItem: {
+              recipes: [
+                {
+                  variantId: null,
+                  ingredients: [
+                    {
+                      id: 'sandwich-milk',
+                      ingredientId: 'milk',
+                      variantId: null,
+                      quantity: d(20),
+                      options: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+
+    expect(quantities(item)).toEqual({
+      'oat-milk': '100',
+      milk: '20',
+    });
+  });
 });

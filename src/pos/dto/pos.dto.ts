@@ -1,6 +1,7 @@
 import {
   ArrayMaxSize,
   IsArray,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -13,6 +14,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { PaymentMethod } from '@prisma/client';
 
 export class CreatePosPairingDto {
   @IsOptional()
@@ -98,4 +100,9 @@ export class PosDisplayTipDto {
   @Min(0)
   @Max(100)
   tipPercent!: number;
+}
+
+export class ConfirmPosDisplayDto {
+  @IsIn([PaymentMethod.CASH, PaymentMethod.CARD, PaymentMethod.TRANSFER])
+  paymentMethod!: PaymentMethod;
 }

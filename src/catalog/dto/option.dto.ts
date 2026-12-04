@@ -128,6 +128,12 @@ export class ItemOptionEffectInputDto {
   @MaxLength(40)
   replacesIngredientId?: string;
 
+  /** Presentación concreta que entra o se descuenta. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  presentationId?: string;
+
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 4 })
   @Min(0)

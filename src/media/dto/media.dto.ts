@@ -13,6 +13,7 @@ export const MEDIA_ENTITY_TYPES = [
   'ITEM',
   'RECIPE',
   'INGREDIENT',
+  'INGREDIENT_PRESENTATION',
   'MENU',
 ] as const;
 

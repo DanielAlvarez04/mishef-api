@@ -41,6 +41,12 @@ beforeEach(() => {
 function build() {
   const prisma: Record<string, any> = {
     ingredient: { findFirst: jest.fn() },
+    item: { findFirst: jest.fn() },
+    ingredientPresentation: {
+      findFirst: jest
+        .fn()
+        .mockResolvedValue({ id: 'pres1', name: 'Principal', unitCost: null }),
+    },
     waste: {
       create: jest.fn().mockImplementation(({ data }) =>
         Promise.resolve({ id: 'w1', ...data }),
@@ -105,6 +111,43 @@ describe('WasteService — merma', () => {
     const data = prisma.waste.create.mock.calls[0][0].data;
     expect(data.quantity.toString()).toBe('1500');
     expect(data.cost.toString()).toBe('30');
+  });
+
+  it('calcula el costo de un producto con su receta', async () => {
+    const { service, prisma } = build();
+    prisma.item.findFirst.mockResolvedValue({
+      id: 'p1',
+      name: 'Tarta',
+      manualCost: null,
+      recipes: [
+        {
+          ingredients: [
+            {
+              quantity: new Prisma.Decimal(100),
+              ingredient: { unitCost: new Prisma.Decimal('0.02') },
+            },
+            {
+              quantity: new Prisma.Decimal(1),
+              ingredient: { unitCost: new Prisma.Decimal('5') },
+            },
+          ],
+        },
+      ],
+    });
+
+    const result = await service.create('org1', 'u1', null, {
+      itemId: 'p1',
+      quantity: '2',
+      reason: WasteReason.SPILL,
+    });
+
+    // 100 × 0.02 + 5 = 7 por unidad; 2 unidades = 14
+    expect(result.cost.toString()).toBe('14');
+
+    const data = prisma.waste.create.mock.calls[0][0].data;
+    expect(data.ingredientName).toBe('Tarta');
+    expect(data.ingredientId).toBeNull();
+    expect(data.displayUnit).toBe(UnitCode.UNIT);
   });
 
   it('rechaza cantidades no positivas', async () => {

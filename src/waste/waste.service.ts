@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { Prisma, WasteReason, type Waste } from '@prisma/client';
+import { Prisma, UnitCode, WasteReason, type Waste } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   sameDimension,
@@ -87,31 +87,136 @@ export class WasteService {
       throw new BadRequestException('La cantidad debe ser mayor que cero');
     }
 
-    const ingredient = await this.prisma.ingredient.findFirst({
-      where: { id: dto.ingredientId, organizationId },
-      select: {
-        id: true,
-        name: true,
-        displayUnit: true,
-        unitCost: true,
-      },
-    });
-
-    if (!ingredient) {
-      throw new NotFoundException('Insumo no encontrado');
+    if (!dto.ingredientId && !dto.itemId) {
+      throw new BadRequestException('Selecciona un insumo o un producto');
     }
 
-    const unit = dto.unit ?? ingredient.displayUnit;
-
-    if (!sameDimension(unit, ingredient.displayUnit)) {
+    if (dto.ingredientId && dto.itemId) {
       throw new BadRequestException(
-        'La unidad no corresponde al insumo (peso, volumen o pieza)',
+        'La merma debe ser de un insumo o de un producto, no de ambos',
       );
     }
 
-    const quantity = toCanonicalQuantity(rawQuantity, unit);
-    const unitCost = ingredient.unitCost ?? new Prisma.Decimal(0);
-    const cost = toMoney(quantity.times(unitCost));
+    let ingredientId: string | null = null;
+    let presentationId: string | null = null;
+    let ingredientName: string;
+    let presentationName: string | null = null;
+    let quantity: Prisma.Decimal;
+    let displayUnit: UnitCode;
+    let cost: Prisma.Decimal;
+
+    if (dto.itemId) {
+      const item = await this.prisma.item.findFirst({
+        where: { id: dto.itemId, organizationId, isActive: true },
+        select: {
+          id: true,
+          name: true,
+          manualCost: true,
+          recipes: {
+            where: { isActive: true, variantId: null },
+            orderBy: { createdAt: 'asc' },
+            take: 1,
+            select: {
+              ingredients: {
+                where: { variantId: null },
+                select: {
+                  quantity: true,
+                  ingredient: { select: { unitCost: true } },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!item) throw new NotFoundException('Producto no encontrado');
+
+      const recipe = item.recipes[0];
+      let recipeCost: Prisma.Decimal | null = null;
+
+      if (recipe && recipe.ingredients.length > 0) {
+        let total = new Prisma.Decimal(0);
+        let complete = true;
+
+        for (const line of recipe.ingredients) {
+          if (line.ingredient.unitCost === null) {
+            complete = false;
+            break;
+          }
+
+          total = total.plus(line.quantity.times(line.ingredient.unitCost));
+        }
+
+        recipeCost = complete ? total : null;
+      }
+
+      const unitCost =
+        recipeCost ?? item.manualCost ?? new Prisma.Decimal(0);
+
+      ingredientName = item.name;
+      quantity = rawQuantity;
+      displayUnit = UnitCode.UNIT;
+      cost = toMoney(quantity.times(unitCost));
+    } else {
+      const ingredient = await this.prisma.ingredient.findFirst({
+        where: { id: dto.ingredientId, organizationId },
+        select: {
+          id: true,
+          name: true,
+          displayUnit: true,
+          unitCost: true,
+        },
+      });
+
+      if (!ingredient) {
+        throw new NotFoundException('Insumo no encontrado');
+      }
+
+      const presentation = dto.presentationId
+        ? await this.prisma.ingredientPresentation.findFirst({
+            where: {
+              id: dto.presentationId,
+              ingredientId: ingredient.id,
+              organizationId,
+              isActive: true,
+            },
+            select: { id: true, name: true, unitCost: true },
+          })
+        : await this.prisma.ingredientPresentation.findFirst({
+            where: {
+              ingredientId: ingredient.id,
+              organizationId,
+              isDefault: true,
+              isActive: true,
+            },
+            select: { id: true, name: true, unitCost: true },
+          });
+
+      if (!presentation) {
+        throw new BadRequestException('La presentación del insumo no existe');
+      }
+
+      const unit = dto.unit ?? ingredient.displayUnit;
+
+      if (!sameDimension(unit, ingredient.displayUnit)) {
+        throw new BadRequestException(
+          'La unidad no corresponde al insumo (peso, volumen o pieza)',
+        );
+      }
+
+      const unitCost =
+        presentation.unitCost ??
+        ingredient.unitCost ??
+        new Prisma.Decimal(0);
+
+      ingredientId = ingredient.id;
+      presentationId = presentation.id;
+      ingredientName = ingredient.name;
+      presentationName = presentation.name;
+      quantity = toCanonicalQuantity(rawQuantity, unit);
+      displayUnit = ingredient.displayUnit;
+      cost = toMoney(quantity.times(unitCost));
+    }
 
     const photoInputKey = dto.photoKey?.trim() || null;
     let photo: StoredImage | null = null;
@@ -165,10 +270,12 @@ export class WasteService {
         data: {
           organizationId,
           branchId,
-          ingredientId: ingredient.id,
-          ingredientName: ingredient.name,
+          ingredientId,
+          presentationId,
+          ingredientName,
+          presentationName,
           quantity,
-          displayUnit: ingredient.displayUnit,
+          displayUnit,
           reason: dto.reason,
           note: dto.note?.trim() || null,
           cost,
@@ -231,6 +338,7 @@ export class WasteService {
       select: {
         id: true,
         ingredientName: true,
+        presentationName: true,
         quantity: true,
         displayUnit: true,
         reason: true,

@@ -5435,6 +5435,7 @@ export class OrdersService {
                     id: true,
                     name: true,
                     kitchenLabel: true,
+                    isNoOption: true,
                     isActive: true,
                   },
                 },
@@ -5446,7 +5447,37 @@ export class OrdersService {
         comboComponents: {
           include: {
             componentItem: {
-              select: { id: true, name: true, price: true, prepMinutes: true },
+              select: {
+                id: true,
+                name: true,
+                price: true,
+                prepMinutes: true,
+                optionGroups: {
+                  orderBy: { sortOrder: 'asc' },
+                  include: {
+                    group: {
+                      select: { id: true, name: true, isActive: true },
+                    },
+                    values: {
+                      orderBy: [
+                        { sortOrder: 'asc' },
+                        { value: { name: 'asc' } },
+                      ],
+                      include: {
+                        value: {
+                          select: {
+                            id: true,
+                            name: true,
+                            kitchenLabel: true,
+                            isNoOption: true,
+                            isActive: true,
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
             },
             variant: { select: { id: true, name: true, priceAdjust: true } },
           },
@@ -5533,7 +5564,56 @@ export class OrdersService {
       );
 
       const quantity = line.quantity ?? 1;
-      const options = this.resolveItemOptions(item, line.options ?? []);
+      const ownSelections = (line.options ?? []).filter(
+        (selection) => !selection.comboComponentId,
+      );
+      const options = this.resolveItemOptions(item, ownSelections).map(
+        (option) => ({
+          ...option,
+          comboComponentId: null as string | null,
+          componentName: null as string | null,
+        }),
+      );
+
+      const components = item.comboComponents ?? [];
+      const componentSelections = new Map<string, RoundItemOptionDto[]>();
+
+      for (const selection of line.options ?? []) {
+        if (!selection.comboComponentId) continue;
+
+        const list = componentSelections.get(selection.comboComponentId) ?? [];
+        list.push(selection);
+        componentSelections.set(selection.comboComponentId, list);
+      }
+
+      const componentIds = new Set(components.map((component) => component.id));
+
+      for (const componentId of componentSelections.keys()) {
+        if (!componentIds.has(componentId)) {
+          throw new BadRequestException(
+            `La opción elegida no pertenece a ${item.name}`,
+          );
+        }
+      }
+
+      for (const component of components) {
+        const componentOptions = this.resolveItemOptions(
+          {
+            name: `${item.name} · ${component.componentItem.name}`,
+            optionGroups: component.componentItem.optionGroups,
+          },
+          componentSelections.get(component.id) ?? [],
+        );
+
+        for (const option of componentOptions) {
+          options.push({
+            ...option,
+            groupName: `${component.componentItem.name} · ${option.groupName}`,
+            comboComponentId: component.id,
+            componentName: component.componentItem.name,
+          });
+        }
+      }
 
       for (const option of options) {
         selections.push({
@@ -5602,6 +5682,8 @@ export class OrdersService {
             optionName: option.optionName,
             kitchenLabel: option.kitchenLabel,
             priceDelta: option.priceDelta,
+            comboComponentId: option.comboComponentId,
+            componentName: option.componentName,
           })),
         },
         exclusions: { create: exclusions },
@@ -5678,6 +5760,7 @@ export class OrdersService {
             id: string;
             name: string;
             kitchenLabel: string | null;
+            isNoOption: boolean;
             isActive: boolean;
           } | null;
         }>;
@@ -5705,12 +5788,14 @@ export class OrdersService {
     for (const group of item.optionGroups) {
       if (!group.group.isActive) continue;
 
-      // Los grupos "Sin ..." nunca suman al precio, aunque el dato histórico
-      // tenga un cargo guardado.
-      const noPrice = isNoPriceOptionGroup(group.group.name);
+      // Los grupos "Sin ..." y las opciones marcadas como «Sin» nunca suman al
+      // precio, aunque el dato histórico tenga un cargo guardado.
+      const groupNoPrice = isNoPriceOptionGroup(group.group.name);
 
       for (const value of group.values) {
         if (!value.isActive || (value.value && !value.value.isActive)) continue;
+
+        const noPrice = groupNoPrice || Boolean(value.value?.isNoOption);
 
         const valueName = value.customName ?? value.value?.name ?? 'Opción';
 
@@ -5772,7 +5857,10 @@ export class OrdersService {
       );
       let chosen = chosenByGroup.get(group.id) ?? [];
 
-      if (chosen.length === 0) {
+      // Solo los grupos obligatorios aplican su opción por defecto. En un
+      // grupo opcional, dejarlo vacío significa «sin opción» y no debe cobrar
+      // ni consumir la default por sorpresa.
+      if (chosen.length === 0 && group.isRequired) {
         chosen = activeValues
           .filter((value) => value.isDefault)
           .map((value) => value.id);
@@ -6056,7 +6144,14 @@ export class OrdersService {
         },
         item: {
           include: {
-            variants: { select: { id: true, recipeFactor: true } },
+            variants: {
+              select: {
+                id: true,
+                recipeFactor: true,
+                presentationId: true,
+                presentation: { select: { ingredientId: true } },
+              },
+            },
             recipes: {
               where: { isActive: true },
               include: { ingredients: { include: { options: true } } },
@@ -6064,7 +6159,14 @@ export class OrdersService {
             extras: { include: { ingredients: true } },
             comboComponents: {
               include: {
-                variant: { select: { id: true, recipeFactor: true } },
+                variant: {
+                  select: {
+                    id: true,
+                    recipeFactor: true,
+                    presentationId: true,
+                    presentation: { select: { ingredientId: true } },
+                  },
+                },
                 componentItem: {
                   include: {
                     recipes: {
@@ -6082,14 +6184,20 @@ export class OrdersService {
 
     const totals = new Map<
       string,
-      { orderItemId: string; ingredientId: string; quantity: Prisma.Decimal }
+      {
+        orderItemId: string;
+        ingredientId: string;
+        presentationId: string | null;
+        quantity: Prisma.Decimal;
+      }
     >();
 
     for (const item of items) {
       const lineQuantity = new Prisma.Decimal(item.quantity);
 
       for (const consumption of consumptionForItem(item)) {
-        const key = `${item.id}:${consumption.ingredientId}`;
+        const presentationId = consumption.presentationId ?? null;
+        const key = `${item.id}:${consumption.ingredientId}:${presentationId ?? 'default'}`;
         const current = totals.get(key);
         const quantity = consumption.quantity.times(lineQuantity);
 
@@ -6099,6 +6207,7 @@ export class OrdersService {
           totals.set(key, {
             orderItemId: item.id,
             ingredientId: consumption.ingredientId,
+            presentationId,
             quantity,
           });
         }
@@ -6113,15 +6222,18 @@ export class OrdersService {
     for (const {
       orderItemId,
       ingredientId,
+      presentationId,
       quantity,
     } of totals.values()) {
       if (quantity.lte(0)) {
         continue;
       }
 
-      // La deduplicación es por artículo: empezar una línea dos veces (o
-      // empezar la ronda después de un artículo) nunca descuenta doble.
-      const dedupeKey = `item:${orderItemId}:${ingredientId}`;
+      // La deduplicación es por artículo y presentación: empezar una línea dos
+      // veces (o empezar la ronda después de un artículo) nunca descuenta doble.
+      const dedupeKey = `item:${orderItemId}:${ingredientId}${
+        presentationId ? `:${presentationId}` : ''
+      }`;
 
       const already = await tx.inventoryMovement.findUnique({
         where: { dedupeKey },
@@ -6211,12 +6323,55 @@ export class OrdersService {
         displayUnit = rows[0].displayUnit;
       }
 
+      // El consumo se descuenta de la presentación principal; el total del
+      // insumo ya se movió arriba. Si no hay presentación (datos viejos) se
+      // registra solo el movimiento del insumo.
+      const presentation =
+        (presentationId
+          ? await tx.ingredientPresentation.findFirst({
+              where: { id: presentationId, ingredientId },
+              select: { id: true, name: true },
+            })
+          : null) ??
+        (await tx.ingredientPresentation.findFirst({
+          where: { ingredientId, isDefault: true },
+          select: { id: true, name: true },
+        }));
+
+      if (presentation) {
+        const amount = quantity.toString();
+
+        if (order.branchId) {
+          await tx.$executeRaw`
+            INSERT INTO "IngredientPresentationStock" ("id", "presentationId", "branchId", "quantity", "createdAt", "updatedAt")
+            VALUES (gen_random_uuid()::text, ${presentation.id}, ${order.branchId}, 0, NOW(), NOW())
+            ON CONFLICT ("presentationId", "branchId") DO NOTHING
+          `;
+          await tx.$executeRaw`
+            UPDATE "IngredientPresentationStock"
+            SET "quantity" = "quantity" - CAST(${amount} AS numeric),
+                "updatedAt" = NOW()
+            WHERE "presentationId" = ${presentation.id}
+              AND "branchId" = ${order.branchId}
+          `;
+        }
+
+        await tx.$executeRaw`
+          UPDATE "IngredientPresentation"
+          SET "organizationStock" = "organizationStock" - CAST(${amount} AS numeric),
+              "updatedAt" = NOW()
+          WHERE "id" = ${presentation.id}
+        `;
+      }
+
       await tx.inventoryMovement.create({
         data: {
           organizationId,
           branchId: order.branchId,
           ingredientId,
+          presentationId: presentation?.id ?? null,
           ingredientName,
+          presentationName: presentation?.name ?? null,
           displayUnit,
           userId,
           type: InventoryMovementType.CONSUMPTION,
@@ -6244,12 +6399,14 @@ export class OrdersService {
 
 interface ConsumptionLine {
   ingredientId: string;
+  presentationId?: string | null;
   quantity: Prisma.Decimal;
 }
 
 interface RecipeLineLike {
   id: string;
   ingredientId: string;
+  presentationId?: string | null;
   variantId: string | null;
   quantity: Prisma.Decimal;
   options: Array<{ ingredientId: string; quantity: Prisma.Decimal }>;
@@ -6263,6 +6420,8 @@ interface RecipeLike {
 interface VariantLike {
   id: string;
   recipeFactor: Prisma.Decimal;
+  presentationId?: string | null;
+  presentation?: { ingredientId: string } | null;
 }
 
 /**
@@ -6284,6 +6443,7 @@ export function consumptionForItem(item: {
     ingredientId: string;
   }>;
   options: Array<{
+    comboComponentId?: string | null;
     itemOptionValue: {
       scaleFactor: Prisma.Decimal;
       effects: Array<{
@@ -6291,6 +6451,7 @@ export function consumptionForItem(item: {
         recipeIngredientId: string | null;
         replacesIngredientId: string | null;
         ingredientId: string | null;
+        presentationId?: string | null;
         quantity: Prisma.Decimal | null;
       }>;
     } | null;
@@ -6307,6 +6468,7 @@ export function consumptionForItem(item: {
       }>;
     }>;
     comboComponents: Array<{
+      id: string;
       componentVariantId: string | null;
       quantity: number;
       variant: VariantLike | null;
@@ -6327,65 +6489,123 @@ export function consumptionForItem(item: {
   );
   const lines: ConsumptionLine[] = [];
 
-  // Efectos de las opciones elegidas sobre la receta: reemplazar un slot,
+  type OptionEffects = {
+    slotReplacements: Map<
+      string,
+      {
+        ingredientId: string;
+        presentationId: string | null;
+        quantity: Prisma.Decimal | null;
+      }
+    >;
+    ingredientReplacements: Map<
+      string,
+      {
+        ingredientId: string;
+        presentationId: string | null;
+        quantity: Prisma.Decimal | null;
+      }
+    >;
+    slotRemovals: Set<string>;
+    ingredientRemovals: Set<string>;
+    additions: Array<{
+      ingredientId: string;
+      presentationId?: string | null;
+      quantity: Prisma.Decimal;
+    }>;
+    optionFactor: Prisma.Decimal;
+  };
+
+  const emptyEffects = (): OptionEffects => ({
+    slotReplacements: new Map(),
+    ingredientReplacements: new Map(),
+    slotRemovals: new Set(),
+    ingredientRemovals: new Set(),
+    additions: [],
+    optionFactor: new Prisma.Decimal(1),
+  });
+
+  // Efectos de un conjunto de opciones sobre la receta: reemplazar un slot,
   // quitar un insumo/slot o añadir consumo extra.
-  const slotReplacements = new Map<
-    string,
-    { ingredientId: string; quantity: Prisma.Decimal | null }
-  >();
-  const slotRemovals = new Set<string>();
-  const ingredientRemovals = new Set<string>();
-  const additions: Array<{
-    ingredientId: string;
-    quantity: Prisma.Decimal;
-  }> = [];
+  const effectsFor = (
+    options: typeof item.options,
+  ): OptionEffects => {
+    const effects = emptyEffects();
 
-  const ingredientReplacements = new Map<
-    string,
-    { ingredientId: string; quantity: Prisma.Decimal | null }
-  >();
+    for (const option of options) {
+      const scale = option.itemOptionValue?.scaleFactor;
+      if (scale) effects.optionFactor = effects.optionFactor.times(scale);
 
-  for (const option of item.options) {
-    for (const effect of option.itemOptionValue?.effects ?? []) {
-      if (effect.action === OptionEffectAction.ADD && effect.ingredientId) {
-        additions.push({
-          ingredientId: effect.ingredientId,
-          quantity: effect.quantity ?? new Prisma.Decimal(1),
-        });
-        continue;
-      }
-
-      if (effect.action === OptionEffectAction.REPLACE && effect.ingredientId) {
-        if (effect.recipeIngredientId) {
-          slotReplacements.set(effect.recipeIngredientId, {
+      for (const effect of option.itemOptionValue?.effects ?? []) {
+        if (effect.action === OptionEffectAction.ADD && effect.ingredientId) {
+          effects.additions.push({
             ingredientId: effect.ingredientId,
-            quantity: effect.quantity,
+            presentationId: effect.presentationId,
+            quantity: effect.quantity ?? new Prisma.Decimal(1),
           });
-        } else if (effect.replacesIngredientId) {
-          ingredientReplacements.set(effect.replacesIngredientId, {
-            ingredientId: effect.ingredientId,
-            quantity: effect.quantity,
-          });
+          continue;
         }
-        continue;
-      }
 
-      if (effect.action === OptionEffectAction.REMOVE) {
-        if (effect.recipeIngredientId) {
-          slotRemovals.add(effect.recipeIngredientId);
+        if (
+          effect.action === OptionEffectAction.REPLACE &&
+          effect.ingredientId
+        ) {
+          if (effect.recipeIngredientId) {
+            effects.slotReplacements.set(effect.recipeIngredientId, {
+              ingredientId: effect.ingredientId,
+              presentationId: effect.presentationId ?? null,
+              quantity: effect.quantity,
+            });
+          } else if (effect.replacesIngredientId) {
+            effects.ingredientReplacements.set(effect.replacesIngredientId, {
+              ingredientId: effect.ingredientId,
+              presentationId: effect.presentationId ?? null,
+              quantity: effect.quantity,
+            });
+          }
+          continue;
         }
-        if (effect.ingredientId) {
-          ingredientRemovals.add(effect.ingredientId);
+
+        if (effect.action === OptionEffectAction.REMOVE) {
+          if (effect.recipeIngredientId) {
+            effects.slotRemovals.add(effect.recipeIngredientId);
+          }
+          if (effect.ingredientId) {
+            effects.ingredientRemovals.add(effect.ingredientId);
+          }
         }
       }
     }
-  }
 
-  // Las opciones de tamaño multiplican el consumo de toda la receta.
-  const optionFactor = item.options.reduce((factor, option) => {
-    const scale = option.itemOptionValue?.scaleFactor;
-    return scale ? factor.times(scale) : factor;
-  }, new Prisma.Decimal(1));
+    return effects;
+  };
+
+  const mergeEffects = (...list: OptionEffects[]): OptionEffects => {
+    const merged = emptyEffects();
+
+    for (const effects of list) {
+      for (const [key, value] of effects.slotReplacements) {
+        merged.slotReplacements.set(key, value);
+      }
+      for (const [key, value] of effects.ingredientReplacements) {
+        merged.ingredientReplacements.set(key, value);
+      }
+      for (const id of effects.slotRemovals) merged.slotRemovals.add(id);
+      for (const id of effects.ingredientRemovals) {
+        merged.ingredientRemovals.add(id);
+      }
+      merged.additions.push(...effects.additions);
+      merged.optionFactor = merged.optionFactor.times(effects.optionFactor);
+    }
+
+    return merged;
+  };
+
+  // Las opciones propias del combo aplican a todos sus componentes; las de un
+  // componente se limitan a la receta de ese componente.
+  const baseEffects = effectsFor(
+    item.options.filter((option) => !option.comboComponentId),
+  );
 
   // Insumos efectivos de una presentación: comunes + propios, con el propio
   // reemplazando al común si repiten insumo.
@@ -6412,6 +6632,7 @@ export function consumptionForItem(item: {
     variantId: string | null,
     multiplier: Prisma.Decimal,
     variants: VariantLike[],
+    effects: OptionEffects,
   ) => {
     const base = recipes.find((candidate) => candidate.variantId === null);
     const legacy = recipes.find(
@@ -6433,16 +6654,21 @@ export function consumptionForItem(item: {
       ? (variants.find((variant) => variant.id === variantId)?.recipeFactor ??
         new Prisma.Decimal(1))
       : new Prisma.Decimal(1);
-    const totalMultiplier = multiplier.times(factor).times(optionFactor);
+    const totalMultiplier = multiplier
+      .times(factor)
+      .times(effects.optionFactor);
+    const selectedVariant = variantId
+      ? variants.find((candidate) => candidate.id === variantId)
+      : undefined;
 
     for (const line of sourceLines) {
-      if (slotRemovals.has(line.id)) {
+      if (effects.slotRemovals.has(line.id)) {
         continue;
       }
 
       const replacement =
-        slotReplacements.get(line.id) ??
-        ingredientReplacements.get(line.ingredientId);
+        effects.slotReplacements.get(line.id) ??
+        effects.ingredientReplacements.get(line.ingredientId);
       const chosenIngredientId = choices.get(line.id);
       const option = chosenIngredientId
         ? line.options.find(
@@ -6454,24 +6680,70 @@ export function consumptionForItem(item: {
       const quantity =
         replacement?.quantity ?? option?.quantity ?? line.quantity;
 
-      if (excluded.has(ingredientId) || ingredientRemovals.has(ingredientId)) {
+      if (
+        excluded.has(ingredientId) ||
+        effects.ingredientRemovals.has(ingredientId)
+      ) {
         continue;
       }
 
+      // La variante del artículo vendible (ej. leche deslactosada) descuenta su
+      // presentación; si no, se usa la presentación del slot o la default.
+      const variantPresentationId =
+        selectedVariant?.presentationId &&
+        selectedVariant.presentation?.ingredientId === line.ingredientId
+          ? selectedVariant.presentationId
+          : null;
+
+      const presentationId = replacement
+        ? replacement.ingredientId === line.ingredientId
+          ? (replacement.presentationId ?? line.presentationId ?? null)
+          : replacement.presentationId
+        : option
+          ? null
+          : (variantPresentationId ?? line.presentationId ?? null);
+
       lines.push({
         ingredientId,
+        presentationId,
         quantity: quantity.times(totalMultiplier),
       });
     }
   };
 
+  const pushAdditions = (
+    additions: OptionEffects["additions"],
+    removals: Set<string>,
+  ) => {
+    for (const addition of additions) {
+      if (excluded.has(addition.ingredientId)) continue;
+      if (removals.has(addition.ingredientId)) continue;
+
+      lines.push(addition);
+    }
+  };
+
   if (item.item.isCombo) {
+    pushAdditions(baseEffects.additions, baseEffects.ingredientRemovals);
+
     for (const component of item.item.comboComponents) {
+      const componentEffects = effectsFor(
+        item.options.filter(
+          (option) => option.comboComponentId === component.id,
+        ),
+      );
+      const merged = mergeEffects(baseEffects, componentEffects);
+
       pushRecipe(
         component.componentItem.recipes,
         component.componentVariantId,
         new Prisma.Decimal(component.quantity),
         component.variant ? [component.variant] : [],
+        merged,
+      );
+      pushAdditions(
+        componentEffects.additions,
+        merged.ingredientRemovals,
       );
     }
   } else {
@@ -6480,7 +6752,9 @@ export function consumptionForItem(item: {
       item.itemVariantId,
       new Prisma.Decimal(1),
       item.item.variants,
+      baseEffects,
     );
+    pushAdditions(baseEffects.additions, baseEffects.ingredientRemovals);
   }
 
   for (const extra of item.extras) {
@@ -6498,17 +6772,6 @@ export function consumptionForItem(item: {
         quantity: line.quantity,
       });
     }
-  }
-
-  for (const addition of additions) {
-    if (
-      excluded.has(addition.ingredientId) ||
-      ingredientRemovals.has(addition.ingredientId)
-    ) {
-      continue;
-    }
-
-    lines.push(addition);
   }
 
   return lines;

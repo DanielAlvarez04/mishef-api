@@ -18,6 +18,7 @@ import { QuantityConverter } from '../common/quantity-converter.service';
 import { isEmptyPatch, sameDecimal } from '../common/patch';
 import { CatalogEntriesService } from './catalog-entries.service';
 import { IngredientQuantitiesService } from './ingredient-quantities.service';
+import { IngredientOptionGroupsService } from './ingredient-option-groups.service';
 import { ItemsService } from './items.service';
 import { UpdateItemDto } from './dto/item.dto';
 import {
@@ -85,6 +86,7 @@ const recipeInclude = {
     include: {
       ingredient: { select: ingredientSelect },
       variant: { select: { id: true, name: true } },
+      scopePresentation: { select: { id: true, name: true } },
       options: {
         orderBy: [{ sortOrder: 'asc' as const }, { id: 'asc' as const }],
         include: { ingredient: { select: ingredientSelect } },
@@ -98,7 +100,9 @@ type RecipeWithRelations = Prisma.RecipeGetPayload<{ include: typeof recipeInclu
 interface ResolvedLine {
   ingredientId: string;
   quantity: Prisma.Decimal;
+  presentationId: string | null;
   variantId: string | null;
+  scopePresentationId: string | null;
   label: string | null;
   isOptional: boolean;
   alternatives: Array<{ ingredientId: string; quantity: Prisma.Decimal }>;
@@ -112,6 +116,8 @@ export interface RecipeFilters {
   publication?: 'published' | 'standalone';
   /** `true` = solo recetas que producen un insumo. */
   producesIngredient?: boolean;
+  /** Receta que produce un insumo concreto. */
+  producesIngredientId?: string;
 }
 
 @Injectable()
@@ -121,6 +127,7 @@ export class RecipesService {
     private readonly ingredientQuantities: IngredientQuantitiesService,
     private readonly quantities: QuantityConverter,
     private readonly catalogEntries: CatalogEntriesService,
+    private readonly ingredientOptionGroups: IngredientOptionGroupsService,
     private readonly items: ItemsService,
   ) {}
 
@@ -140,7 +147,11 @@ export class RecipesService {
           : filters.publication === 'standalone'
             ? { itemId: null }
             : {}),
-        ...(filters.producesIngredient ? { producesIngredientId: { not: null } } : {}),
+        ...(filters.producesIngredientId
+          ? { producesIngredientId: filters.producesIngredientId }
+          : filters.producesIngredient
+            ? { producesIngredientId: { not: null } }
+            : {}),
         ...(search ? { name: { contains: search, mode: 'insensitive' as const } } : {}),
       },
       include: recipeInclude,
@@ -221,6 +232,7 @@ export class RecipesService {
       organizationId,
       dto.itemId ?? null,
       dto.ingredients ?? [],
+      dto.produce?.ingredientId ?? null,
     );
 
     const recipeId = await this.prisma.$transaction(async (tx) => {
@@ -237,18 +249,13 @@ export class RecipesService {
           ingredients: {
             create: lines.map((line, index) => ({
               ingredientId: line.ingredientId,
+              presentationId: line.presentationId,
               variantId: line.variantId,
+              scopePresentationId: line.scopePresentationId,
               label: line.label,
               quantity: line.quantity,
               isOptional: line.isOptional,
               sortOrder: index,
-              options: {
-                create: line.alternatives.map((alternative, optionIndex) => ({
-                  ingredientId: alternative.ingredientId,
-                  quantity: alternative.quantity,
-                  sortOrder: optionIndex,
-                })),
-              },
             })),
           },
         },
@@ -296,6 +303,19 @@ export class RecipesService {
         await this.publishInTx(tx, organizationId, recipe.id, dto.publish);
       }
 
+      const linked = await tx.recipe.findUnique({
+        where: { id: recipe.id },
+        select: { itemId: true },
+      });
+
+      if (linked?.itemId) {
+        await this.ingredientOptionGroups.syncItem(
+          tx,
+          organizationId,
+          linked.itemId,
+        );
+      }
+
       return recipe.id;
     });
 
@@ -318,7 +338,12 @@ export class RecipesService {
     const lines =
       dto.ingredients === undefined
         ? undefined
-        : await this.resolveLines(organizationId, scopeItemId, dto.ingredients);
+        : await this.resolveLines(
+            organizationId,
+            scopeItemId,
+            dto.ingredients,
+            dto.produce?.ingredientId ?? recipe.producesIngredientId ?? null,
+          );
 
     const name = dto.name === undefined ? undefined : dto.name.trim();
     const description =
@@ -398,7 +423,9 @@ export class RecipesService {
           data: lines.map((line, index) => ({
             recipeId: recipe.id,
             ingredientId: line.ingredientId,
+            presentationId: line.presentationId,
             variantId: line.variantId,
+            scopePresentationId: line.scopePresentationId,
             label: line.label,
             quantity: line.quantity,
             isOptional: line.isOptional,
@@ -406,27 +433,6 @@ export class RecipesService {
           })),
         });
 
-        const created = await tx.recipeIngredient.findMany({
-          where: { recipeId: recipe.id },
-          orderBy: { sortOrder: 'asc' },
-          select: { id: true },
-        });
-
-        for (const [index, line] of lines.entries()) {
-          const ingredient = created[index];
-          if (!ingredient) continue;
-
-          if (line.alternatives.length > 0) {
-            await tx.recipeIngredientOption.createMany({
-              data: line.alternatives.map((alternative, optionIndex) => ({
-                recipeIngredientId: ingredient.id,
-                ingredientId: alternative.ingredientId,
-                quantity: alternative.quantity,
-                sortOrder: optionIndex,
-              })),
-            });
-          }
-        }
       }
 
       if (dto.produce) {
@@ -440,7 +446,9 @@ export class RecipesService {
           ).map((line) => ({
             ingredientId: line.ingredientId,
             quantity: line.quantity,
+            presentationId: null,
             variantId: null,
+            scopePresentationId: null,
             label: null,
             isOptional: false,
             alternatives: [],
@@ -458,6 +466,19 @@ export class RecipesService {
 
       if (dto.publish) {
         await this.publishInTx(tx, organizationId, recipe.id, dto.publish);
+      }
+
+      const linked = await tx.recipe.findUnique({
+        where: { id: recipe.id },
+        select: { itemId: true },
+      });
+
+      if (linked?.itemId) {
+        await this.ingredientOptionGroups.syncItem(
+          tx,
+          organizationId,
+          linked.itemId,
+        );
       }
     });
 
@@ -809,12 +830,41 @@ export class RecipesService {
 
       const stockAfter = new Prisma.Decimal(branchRows[0].quantity);
 
+      // La producción entra a la presentación principal del insumo.
+      const presentation = await tx.ingredientPresentation.findFirst({
+        where: { ingredientId: ingredient.id, isDefault: true },
+        select: { id: true, name: true },
+      });
+
+      if (presentation) {
+        await tx.$executeRaw`
+          INSERT INTO "IngredientPresentationStock" ("id", "presentationId", "branchId", "quantity", "createdAt", "updatedAt")
+          VALUES (gen_random_uuid()::text, ${presentation.id}, ${branchId}, 0, NOW(), NOW())
+          ON CONFLICT ("presentationId", "branchId") DO NOTHING
+        `;
+        await tx.$executeRaw`
+          UPDATE "IngredientPresentationStock"
+          SET "quantity" = "quantity" + CAST(${amount} AS numeric),
+              "updatedAt" = NOW()
+          WHERE "presentationId" = ${presentation.id}
+            AND "branchId" = ${branchId}
+        `;
+        await tx.$executeRaw`
+          UPDATE "IngredientPresentation"
+          SET "organizationStock" = "organizationStock" + CAST(${amount} AS numeric),
+              "updatedAt" = NOW()
+          WHERE "id" = ${presentation.id}
+        `;
+      }
+
       await tx.inventoryMovement.create({
         data: {
           organizationId,
           branchId,
           ingredientId: ingredient.id,
+          presentationId: presentation?.id ?? null,
           ingredientName: ingredient.name,
+          presentationName: presentation?.name ?? null,
           displayUnit: ingredient.displayUnit,
           userId,
           type: InventoryMovementType.PRODUCTION,
@@ -848,12 +898,34 @@ export class RecipesService {
     organizationId: string | null,
     itemId: string | null,
     input: RecipeIngredientInputDto[],
+    producedIngredientId: string | null = null,
   ): Promise<ResolvedLine[]> {
     const lines: ResolvedLine[] = [];
     const seen = new Set<string>();
 
     for (const line of input) {
       const variantId = line.variantId ?? null;
+      const scopePresentationId = line.scopePresentationId ?? null;
+      const presentationId = line.presentationId ?? null;
+
+      if (presentationId) {
+        const presentation = await this.prisma.ingredientPresentation.findFirst({
+          where: { id: presentationId, ingredientId: line.ingredientId },
+          select: { id: true },
+        });
+
+        if (!presentation) {
+          throw new BadRequestException(
+            'La presentación no pertenece al insumo de la receta',
+          );
+        }
+      }
+
+      if (variantId && scopePresentationId) {
+        throw new BadRequestException(
+          'Un insumo no puede pertenecer a una presentación de artículo y de insumo a la vez',
+        );
+      }
 
       if (variantId) {
         if (!itemId) {
@@ -874,11 +946,31 @@ export class RecipesService {
         }
       }
 
-      const key = `${variantId ?? 'common'}:${line.ingredientId}`;
+      if (scopePresentationId) {
+        if (!producedIngredientId) {
+          throw new BadRequestException(
+            'Solo una receta que produce un insumo puede tener insumos por presentación del insumo',
+          );
+        }
+
+        const presentation = await this.prisma.ingredientPresentation.findFirst({
+          where: { id: scopePresentationId, ingredientId: producedIngredientId },
+          select: { id: true },
+        });
+
+        if (!presentation) {
+          throw new BadRequestException(
+            'La presentación no pertenece al insumo de la receta',
+          );
+        }
+      }
+
+      const scope = variantId ?? scopePresentationId ?? 'common';
+      const key = `${scope}:${line.ingredientId}`;
 
       if (seen.has(key)) {
         throw new BadRequestException(
-          variantId
+          scope !== 'common'
             ? 'El insumo está repetido en la misma presentación'
             : 'El insumo está repetido en la receta común',
         );
@@ -903,7 +995,9 @@ export class RecipesService {
       lines.push({
         ingredientId: defaultOption.ingredientId,
         quantity: defaultOption.quantity,
+        presentationId,
         variantId,
+        scopePresentationId,
         label: line.label?.trim() || null,
         isOptional: line.isOptional ?? false,
         alternatives,
@@ -1109,6 +1203,12 @@ export class RecipesService {
       where: { id: recipe.id },
       data: { itemId: item.id },
     });
+
+    await this.ingredientOptionGroups.syncItem(
+      tx,
+      organizationId,
+      item.id,
+    );
   }
 
   private async attachProduction(
@@ -1117,6 +1217,7 @@ export class RecipesService {
     recipeId: string,
     recipeName: string,
     production: {
+      ingredientId?: string;
       displayUnit: UnitCode;
       yieldQuantity: number;
       categoryId?: string;
@@ -1167,14 +1268,19 @@ export class RecipesService {
       select: { producesIngredientId: true },
     });
 
-    // Se busca primero por el vínculo de producción: así renombrar la receta
-    // actualiza el mismo insumo en lugar de crear otro.
-    let existing = currentRecipe?.producesIngredientId
+    // Se busca primero por el vínculo explicitado o de producción: así
+    // renombrar la receta actualiza el mismo insumo en lugar de crear otro.
+    let existing = production.ingredientId
       ? await tx.ingredient.findFirst({
-          where: { id: currentRecipe.producesIngredientId, organizationId },
+          where: { id: production.ingredientId, organizationId },
           include: { producedByRecipe: { select: { id: true } } },
         })
-      : null;
+      : currentRecipe?.producesIngredientId
+        ? await tx.ingredient.findFirst({
+            where: { id: currentRecipe.producesIngredientId, organizationId },
+            include: { producedByRecipe: { select: { id: true } } },
+          })
+        : null;
 
     if (!existing) {
       existing = await tx.ingredient.findFirst({
@@ -1260,6 +1366,17 @@ export class RecipesService {
           minStock: canonicalMinStock ?? new Prisma.Decimal(0),
         },
       });
+
+      await tx.ingredientPresentation.create({
+        data: {
+          organizationId,
+          ingredientId: created.id,
+          name: 'Principal',
+          isDefault: true,
+          organizationStock: new Prisma.Decimal(0),
+        },
+      });
+
       ingredientId = created.id;
     }
 
@@ -1415,11 +1532,12 @@ export class RecipesService {
 
     const ingredients = recipe.ingredients.map((line) => {
       const displayUnit = line.ingredient.displayUnit;
-      const { variant, ...restLine } = line;
+      const { variant, scopePresentation, ...restLine } = line;
 
       return {
         ...restLine,
         variantName: variant?.name ?? null,
+        scopePresentationName: scopePresentation?.name ?? null,
         quantity: fromCanonicalQuantity(line.quantity, displayUnit),
         ingredient: this.displayIngredient(line.ingredient),
         options: line.options.map((option) => ({
@@ -1540,7 +1658,9 @@ function normalizeOptional(value: string | null | undefined): string | null {
 function sameRecipeLines(
   current: ReadonlyArray<{
     ingredientId: string;
+    presentationId: string | null;
     variantId: string | null;
+    scopePresentationId: string | null;
     quantity: Prisma.Decimal;
     label: string | null;
     isOptional: boolean;
@@ -1558,7 +1678,10 @@ function sameRecipeLines(
 
     if (
       line.ingredientId !== target.ingredientId ||
+      (line.presentationId ?? null) !== (target.presentationId ?? null) ||
       (line.variantId ?? null) !== (target.variantId ?? null) ||
+      (line.scopePresentationId ?? null) !==
+        (target.scopePresentationId ?? null) ||
       !sameDecimal(line.quantity, target.quantity) ||
       (line.label ?? null) !== (target.label ?? null) ||
       line.isOptional !== target.isOptional ||

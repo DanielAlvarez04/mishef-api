@@ -387,27 +387,28 @@ model Organization {
   /// Los defaults viven en `src/common/features.ts`.
   featureOverrides Json @default("{}")
 
-  memberships          Membership[]
-  branches             Branch[]
-  orders               Order[]
-  payments             Payment[]
-  inventoryMovements   InventoryMovement[]
-  wastes               Waste[]
-  auditLogs            AuditLog[]
-  categories           Category[]
-  categoryOverrides    CategoryOverride[]
-  items                Item[]
-  ingredients          Ingredient[]
-  recipes              Recipe[]
-  catalogEntries       CatalogEntry[]
-  ingredientCategories IngredientCategory[]
-  ingredientLocations  IngredientLocation[]
-  optionGroups         OptionGroup[]
-  menus                Menu[]
-  mediaAssets          MediaAsset[]
-  kitchenStations      KitchenStation[]
-  kitchenPositions     KitchenPosition[]
-  kitchenCourses       KitchenCourse[]
+  memberships             Membership[]
+  branches                Branch[]
+  orders                  Order[]
+  payments                Payment[]
+  inventoryMovements      InventoryMovement[]
+  wastes                  Waste[]
+  auditLogs               AuditLog[]
+  categories              Category[]
+  categoryOverrides       CategoryOverride[]
+  items                   Item[]
+  ingredients             Ingredient[]
+  ingredientPresentations IngredientPresentation[]
+  recipes                 Recipe[]
+  catalogEntries          CatalogEntry[]
+  ingredientCategories    IngredientCategory[]
+  ingredientLocations     IngredientLocation[]
+  optionGroups            OptionGroup[]
+  menus                   Menu[]
+  mediaAssets             MediaAsset[]
+  kitchenStations         KitchenStation[]
+  kitchenPositions        KitchenPosition[]
+  kitchenCourses          KitchenCourse[]
 
   mercadoPagoConnection MercadoPagoConnection?
   mercadoPagoTerminals  MercadoPagoTerminal[]
@@ -560,13 +561,14 @@ model Branch {
   createdAt             DateTime              @default(now())
   updatedAt             DateTime              @updatedAt
 
-  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  memberships  Membership[]
-  stock        BranchStock[]
-  movements    InventoryMovement[]
-  wastes       Waste[]
-  orders       Order[]
-  payments     Payment[]
+  organization       Organization                  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  memberships        Membership[]
+  stock              BranchStock[]
+  presentationStocks IngredientPresentationStock[]
+  movements          InventoryMovement[]
+  wastes             Waste[]
+  orders             Order[]
+  payments           Payment[]
 
   mercadoPagoTerminals  MercadoPagoTerminal[]
   cashSessions          CashSession[]
@@ -804,6 +806,8 @@ model Item {
   description      String?
   sku              String? // Código interno / importación CSV
   price            Decimal  @db.Decimal(12, 2) // Precio final con IVA incluido
+  /// Costo manual cuando el artículo no tiene receta (productos de reventa).
+  manualCost       Decimal? @db.Decimal(12, 2)
   taxRate          Decimal? @db.Decimal(5, 4) // Tasa aplicable; null = no configurada (no se asume ninguna)
   /// Estación primaria de cocina para el modo Avanzado.
   defaultStationId String?
@@ -846,37 +850,44 @@ model Item {
 }
 
 model ItemVariant {
-  id            String   @id @default(cuid())
-  itemId        String   @map("productId")
-  name          String // ej: "Chico", "Regular", "Grande", "Sin azúcar"
+  id              String   @id @default(cuid())
+  itemId          String   @map("productId")
+  name            String // ej: "Chico", "Regular", "Grande", "Sin azúcar"
   /// SKU propio: el del artículo más el sufijo de la presentación (XVA101A).
-  sku           String?
+  sku             String?
   /// Presentación que el menú muestra por defecto. Solo una por artículo.
-  isPrimary     Boolean  @default(false)
-  priceAdjust   Decimal  @default(0.0000) @db.Decimal(12, 2)
+  isPrimary       Boolean  @default(false)
+  /// Presentación de inventario que se descuenta al vender esta variante.
+  presentationId  String?
+  priceAdjust     Decimal  @default(0.0000) @db.Decimal(12, 2)
+  /// El precio se editó y no se sobrescribe al cambiar el extra global.
+  priceOverridden Boolean  @default(false)
   /// Multiplicador del consumo de la receta base. Regular = 1.
-  recipeFactor  Decimal  @default(1) @db.Decimal(6, 3)
+  recipeFactor    Decimal  @default(1) @db.Decimal(6, 3)
   /// Imagen propia de la presentación. Si falta, se usa la del artículo.
-  imageKey      String?
-  imageUrl      String?
+  imageKey        String?
+  imageUrl        String?
   /// Variantes optimizadas (AVIF + JPEG por ancho) con sus URLs públicas.
-  imageVariants Json?
+  imageVariants   Json?
   /// Nombre legible de la imagen (solo referencia, como en CatalogEntry).
-  imageName     String?
-  isActive      Boolean  @default(true)
-  sortOrder     Int      @default(0)
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  imageName       String?
+  isActive        Boolean  @default(true)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
-  item                   Item               @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  item                   Item                    @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  presentation           IngredientPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
   orderItems             OrderItem[]
   recipes                Recipe[]
   recipeIngredients      RecipeIngredient[]
   comboComponents        ComboComponent[]
-  promotionsAsFree       ComboPromotion[]   @relation("ComboPromotionFreeVariant")
-  promotionsAsDiscounted ComboPromotion[]   @relation("ComboPromotionDiscountedVariant")
+  promotionsAsFree       ComboPromotion[]        @relation("ComboPromotionFreeVariant")
+  promotionsAsDiscounted ComboPromotion[]        @relation("ComboPromotionDiscountedVariant")
 
+  @@unique([itemId, presentationId])
   @@index([itemId])
+  @@index([presentationId])
   @@map("ProductVariant")
 }
 
@@ -909,36 +920,48 @@ model OptionGroup {
   organizationId String?
   name           String
   description    String?
+  /// Grupo administrado por un insumo: sus valores son sus presentaciones.
+  ingredientId   String?
   sortOrder      Int      @default(0)
   isActive       Boolean  @default(true)
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
   organization Organization?     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ingredient   Ingredient?       @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
   values       OptionValue[]
   itemGroups   ItemOptionGroup[]
 
   @@unique([organizationId, name])
+  @@unique([organizationId, ingredientId])
   @@index([organizationId, isActive])
+  @@index([ingredientId])
 }
 
 /// Valor de un grupo ("Salsa roja", "Bistec", "Leche de almendra").
 model OptionValue {
-  id           String   @id @default(cuid())
-  groupId      String
-  name         String
+  id             String   @id @default(cuid())
+  groupId        String
+  name           String
   /// Texto que se muestra a cocina; si falta se usa `name`.
-  kitchenLabel String?
-  sortOrder    Int      @default(0)
-  isActive     Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  kitchenLabel   String?
+  /// Presentación del insumo que representa esta opción.
+  presentationId String?
+  /// Opción "Sin ...": no cobra y quita el ingrediente de la receta.
+  isNoOption     Boolean  @default(false)
+  sortOrder      Int      @default(0)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
-  group      OptionGroup       @relation(fields: [groupId], references: [id], onDelete: Cascade)
-  itemValues ItemOptionValue[]
+  group        OptionGroup             @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  presentation IngredientPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  itemValues   ItemOptionValue[]
 
   @@unique([groupId, name])
+  @@unique([groupId, presentationId])
   @@index([groupId])
+  @@index([presentationId])
 }
 
 /// Asignación de un grupo a un artículo, con sus reglas de selección.
@@ -975,6 +998,8 @@ model ItemOptionValue {
   /// Opción propia del artículo (no existe en la biblioteca).
   customName        String?
   priceDelta        Decimal  @default(0) @db.Decimal(12, 2)
+  /// El precio se editó en este artículo y no se sobrescribe al cambiar el global.
+  priceOverridden   Boolean  @default(false)
   /// Multiplicador del consumo de la receta para esta opción (tamaños).
   scaleFactor       Decimal  @default(1) @db.Decimal(6, 3)
   /// Opción que el POS preselecciona. Solo una por grupo.
@@ -1008,17 +1033,21 @@ model ItemOptionEffect {
   replacesIngredientId String?
   /// Insumo que entra (REPLACE/ADD) o que se quita (REMOVE por insumo).
   ingredientId         String?
+  /// Presentación concreta que entra o se descuenta.
+  presentationId       String?
   quantity             Decimal?           @db.Decimal(12, 4)
 
-  itemOptionValue    ItemOptionValue   @relation(fields: [itemOptionValueId], references: [id], onDelete: Cascade)
-  recipeIngredient   RecipeIngredient? @relation(fields: [recipeIngredientId], references: [id], onDelete: Cascade)
-  replacesIngredient Ingredient?       @relation("OptionEffectReplacesIngredient", fields: [replacesIngredientId], references: [id], onDelete: Cascade)
-  ingredient         Ingredient?       @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  itemOptionValue    ItemOptionValue         @relation(fields: [itemOptionValueId], references: [id], onDelete: Cascade)
+  recipeIngredient   RecipeIngredient?       @relation(fields: [recipeIngredientId], references: [id], onDelete: Cascade)
+  replacesIngredient Ingredient?             @relation("OptionEffectReplacesIngredient", fields: [replacesIngredientId], references: [id], onDelete: Cascade)
+  ingredient         Ingredient?             @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  presentation       IngredientPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
 
   @@index([itemOptionValueId])
   @@index([recipeIngredientId])
   @@index([replacesIngredientId])
   @@index([ingredientId])
+  @@index([presentationId])
 }
 
 /// Promoción de un combo (descuento por porcentaje, importe fijo o 2x1).
@@ -1128,6 +1157,7 @@ model Ingredient {
   id             String   @id @default(cuid())
   organizationId String?
   name           String
+  notes          String?
   sku            String? // Código interno / referencia proveedor
   /**
    * Unidad canónica de almacenamiento: siempre G, ML o UNIT.
@@ -1154,6 +1184,7 @@ model Ingredient {
   category               IngredientCategory?         @relation(fields: [categoryId], references: [id], onDelete: SetNull)
   location               IngredientLocation?         @relation(fields: [locationId], references: [id], onDelete: SetNull)
   soldItem               Item?                       @relation("IngredientSoldItem", fields: [soldItemId], references: [id], onDelete: SetNull)
+  presentations          IngredientPresentation[]
   recipeIngredients      RecipeIngredient[]
   ingredientOptions      RecipeIngredientOption[]
   orderChoices           OrderItemIngredientChoice[]
@@ -1165,6 +1196,7 @@ model Ingredient {
   orderItemExclusions    OrderItemExclusion[]
   optionEffects          ItemOptionEffect[]
   optionEffectsReplacing ItemOptionEffect[]          @relation("OptionEffectReplacesIngredient")
+  optionGroups           OptionGroup[]
   branchStocks           BranchStock[]
   wastes                 Waste[]
 
@@ -1173,6 +1205,61 @@ model Ingredient {
   @@index([organizationId, isActive])
   @@index([organizationId, categoryId])
   @@index([organizationId, locationId])
+}
+
+/// Presentación de un insumo (ej. Leche entera, deslactosada, light).
+model IngredientPresentation {
+  id                String   @id @default(cuid())
+  organizationId    String?
+  ingredientId      String
+  name              String
+  sku               String?
+  isDefault         Boolean  @default(false)
+  isActive          Boolean  @default(true)
+  sortOrder         Int      @default(0)
+  /// Valores nulos = hereda del insumo.
+  unitCost          Decimal? @db.Decimal(12, 6)
+  minStock          Decimal? @db.Decimal(12, 4)
+  maxStock          Decimal? @db.Decimal(12, 4)
+  locationId        String?
+  /// Cargo extra global de venta al elegir esta presentación.
+  extraPrice        Decimal  @default(0) @db.Decimal(12, 2)
+  /// Stock consolidado de la organización para esta presentación.
+  organizationStock Decimal  @default(0) @db.Decimal(12, 4)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  organization      Organization?                 @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ingredient        Ingredient                    @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  location          IngredientLocation?           @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  branchStocks      IngredientPresentationStock[]
+  movements         InventoryMovement[]
+  wastes            Waste[]
+  recipeIngredients RecipeIngredient[]            @relation("RecipeIngredientPresentation")
+  recipeScopes      RecipeIngredient[]            @relation("RecipeIngredientScope")
+  optionValues      OptionValue[]
+  itemVariants      ItemVariant[]
+  optionEffects     ItemOptionEffect[]
+
+  @@unique([ingredientId, name])
+  @@index([organizationId, isActive])
+  @@index([ingredientId])
+}
+
+/// Stock de una presentación por sucursal.
+model IngredientPresentationStock {
+  id             String   @id @default(cuid())
+  presentationId String
+  branchId       String
+  quantity       Decimal  @default(0) @db.Decimal(12, 4)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  presentation IngredientPresentation @relation(fields: [presentationId], references: [id], onDelete: Cascade)
+  branch       Branch                 @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@unique([presentationId, branchId])
+  @@index([branchId])
 }
 
 /// Equivalencia explícita entre dimensiones distintas para UN ingrediente
@@ -1207,8 +1294,9 @@ model IngredientLocation {
   createdAt      DateTime @default(now())
   updatedAt      DateTime @updatedAt
 
-  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  ingredients  Ingredient[]
+  organization  Organization?            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ingredients   Ingredient[]
+  presentations IngredientPresentation[]
 
   @@unique([organizationId, name])
   @@index([organizationId, isActive])
@@ -1318,28 +1406,36 @@ model Recipe {
 }
 
 model RecipeIngredient {
-  id           String  @id @default(cuid())
-  recipeId     String
+  id             String  @id @default(cuid())
+  recipeId       String
   /// Insumo default del slot (puede cambiarse al pedir entre las alternativas).
-  ingredientId String
+  ingredientId   String
+  /// Presentación por defecto del insumo.
+  presentationId String?
   /// `null` = común a todas las presentaciones; si no, solo a esa.
-  variantId    String?
+  variantId      String?
+  /// Presentación del insumo producido a la que aplica la línea.
+  scopePresentationId String?
   /// Nombre del slot (ej. "Leche"); si falta se usa el nombre del insumo.
-  label        String?
-  quantity     Decimal @db.Decimal(12, 4) // Cantidad en la unidad canónica del ingrediente
-  isOptional   Boolean @default(false)
-  sortOrder    Int     @default(0)
+  label          String?
+  quantity       Decimal @db.Decimal(12, 4) // Cantidad en la unidad canónica del ingrediente
+  isOptional     Boolean @default(false)
+  sortOrder      Int     @default(0)
 
   recipe        Recipe                      @relation(fields: [recipeId], references: [id], onDelete: Cascade)
   ingredient    Ingredient                  @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  presentation  IngredientPresentation?     @relation("RecipeIngredientPresentation", fields: [presentationId], references: [id], onDelete: SetNull)
+  scopePresentation IngredientPresentation? @relation("RecipeIngredientScope", fields: [scopePresentationId], references: [id], onDelete: Cascade)
   variant       ItemVariant?                @relation(fields: [variantId], references: [id], onDelete: Cascade)
   options       RecipeIngredientOption[]
   orderChoices  OrderItemIngredientChoice[]
   optionEffects ItemOptionEffect[]
 
   @@index([recipeId, variantId])
+  @@index([recipeId, scopePresentationId])
   @@index([ingredientId])
   @@index([variantId])
+  @@index([scopePresentationId])
 }
 
 /// Alternativa de un ingrediente de receta (ej. leche deslactosada o de coco).
@@ -1376,37 +1472,43 @@ model OrderItemIngredientChoice {
 }
 
 model InventoryMovement {
-  id             String                @id @default(cuid())
-  organizationId String
-  branchId       String?
+  id               String                @id @default(cuid())
+  organizationId   String
+  branchId         String?
   /// `null` si el producto se eliminó; el kardex se conserva.
-  ingredientId   String?
+  ingredientId     String?
+  /// Presentación concreta del insumo.
+  presentationId   String?
   /// Nombre del producto en el momento del movimiento (snapshot).
-  ingredientName String
+  ingredientName   String
+  /// Nombre de la presentación al momento del movimiento (snapshot).
+  presentationName String?
   /// Unidad visible del producto en el momento del movimiento.
-  displayUnit    UnitCode
-  userId         String?
-  type           InventoryMovementType
-  quantity       Decimal               @db.Decimal(12, 4) // Positivo = entrada, Negativo = salida
-  stockAfter     Decimal?              @db.Decimal(12, 4) // Saldo resultante (kardex auditable)
-  reason         String?
+  displayUnit      UnitCode
+  userId           String?
+  type             InventoryMovementType
+  quantity         Decimal               @db.Decimal(12, 4) // Positivo = entrada, Negativo = salida
+  stockAfter       Decimal?              @db.Decimal(12, 4) // Saldo resultante (kardex auditable)
+  reason           String?
   /// Costo por unidad canónica en el momento del movimiento (compras).
-  unitCost       Decimal?              @db.Decimal(12, 6)
-  referenceId    String? // ID de orden, ronda, etc.
-  referenceType  String? // "ORDER_ROUND", "ADJUSTMENT", etc.
-  dedupeKey      String?               @unique // idempotencia de consumos
-  createdAt      DateTime              @default(now())
+  unitCost         Decimal?              @db.Decimal(12, 6)
+  referenceId      String? // ID de orden, ronda, etc.
+  referenceType    String? // "ORDER_ROUND", "ADJUSTMENT", etc.
+  dedupeKey        String?               @unique // idempotencia de consumos
+  createdAt        DateTime              @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  organization Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?                 @relation(fields: [branchId], references: [id], onDelete: SetNull)
   // `SetNull`: el kardex se conserva aunque se elimine el producto.
-  ingredient   Ingredient?  @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+  ingredient   Ingredient?             @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+  presentation IngredientPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
   // `SetNull`: el kardex se conserva aunque se elimine la cuenta del autor.
-  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user         User?                   @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
   @@index([branchId, createdAt])
   @@index([ingredientId])
+  @@index([presentationId])
   @@index([userId])
 }
 
@@ -1864,6 +1966,10 @@ model OrderItemOption {
   optionName        String
   kitchenLabel      String?
   priceDelta        Decimal @default(0) @db.Decimal(12, 2)
+  /// Componente del combo al que pertenece la opción (null = opción del combo).
+  comboComponentId  String?
+  /// Snapshot del nombre del componente del combo.
+  componentName     String?
 
   orderItem       OrderItem        @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
   itemOptionValue ItemOptionValue? @relation(fields: [itemOptionValueId], references: [id], onDelete: SetNull)
@@ -2170,6 +2276,8 @@ model PosDisplay {
   branchId       String?
   name           String
   tokenHash      String    @unique
+  /// Token para reconstruir el enlace/QR de la pantalla desde la lista.
+  token          String?
   isActive       Boolean   @default(true)
   /// Último estado publicado por el POS (líneas, total, propina, confirmación).
   state          Json?
@@ -2781,33 +2889,39 @@ enum WasteReason {
 
 /// Merma de un insumo, con costo calculado y evidencia fotográfica.
 model Waste {
-  id             String      @id @default(cuid())
-  organizationId String
-  branchId       String?
-  ingredientId   String?
+  id               String      @id @default(cuid())
+  organizationId   String
+  branchId         String?
+  ingredientId     String?
+  /// Presentación concreta del insumo.
+  presentationId   String?
   /// Nombre del insumo en el momento del registro (snapshot).
-  ingredientName String
+  ingredientName   String
+  /// Nombre de la presentación al momento del registro (snapshot).
+  presentationName String?
   /// Cantidad en la unidad canónica del insumo.
-  quantity       Decimal     @db.Decimal(12, 4)
+  quantity         Decimal     @db.Decimal(12, 4)
   /// Unidad visible con la que se capturó.
-  displayUnit    UnitCode
-  reason         WasteReason
-  note           String?
+  displayUnit      UnitCode
+  reason           WasteReason
+  note             String?
   /// Costo de la merma (cantidad canónica × costo del insumo).
-  cost           Decimal     @db.Decimal(12, 2)
-  photoKey       String?
-  photoUrl       String?
-  userId         String?
-  createdAt      DateTime    @default(now())
+  cost             Decimal     @db.Decimal(12, 2)
+  photoKey         String?
+  photoUrl         String?
+  userId           String?
+  createdAt        DateTime    @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
-  ingredient   Ingredient?  @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
-  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?                 @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  ingredient   Ingredient?             @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+  presentation IngredientPresentation? @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  user         User?                   @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
   @@index([branchId, createdAt])
   @@index([ingredientId])
+  @@index([presentationId])
 }
 
 /// Dirección anterior de un negocio.
