@@ -36,6 +36,16 @@ export interface PointReceiptPrintResult {
   warnings: string[];
 }
 
+export interface PointTextPrintInput {
+  organizationId: string;
+  branchId: string | null;
+  /** Texto ya formateado con etiquetas de la terminal ({b}, {br}, etc.). */
+  content: string;
+  /** Referencia externa de la acción (máx. 64 caracteres). */
+  reference: string;
+  terminalIds?: Array<string | null>;
+}
+
 /**
  * Envía el ticket a una terminal Point Smart.
  *
@@ -53,6 +63,26 @@ export class PointReceiptPrintService {
   ) {}
 
   async print(input: PointReceiptPrintInput): Promise<PointReceiptPrintResult> {
+    const rendered = renderReceiptText(input.template, input.receipt);
+
+    return this.send({
+      organizationId: input.organizationId,
+      branchId: input.branchId,
+      terminalIds: input.terminalIds,
+      content: rendered.content,
+      reference: input.reference,
+      warnings: rendered.warnings,
+    });
+  }
+
+  /** Imprime texto libre (cortes de caja, avisos) sin plantilla de pedido. */
+  async printText(input: PointTextPrintInput): Promise<PointReceiptPrintResult> {
+    return this.send({ ...input, warnings: [] });
+  }
+
+  private async send(
+    input: PointTextPrintInput & { warnings?: string[] },
+  ): Promise<PointReceiptPrintResult> {
     const terminal = await this.resolveTerminal(
       input.organizationId,
       input.branchId,
@@ -66,14 +96,11 @@ export class PointReceiptPrintService {
     }
 
     const accessToken = await this.tokens.getAccessToken(input.organizationId);
-    const warnings: string[] = [];
+    const warnings = input.warnings ?? [];
     const uniqueReference = `${input.reference.slice(0, 50)}-${randomUUID().slice(
       0,
       8,
     )}`;
-
-    const rendered = renderReceiptText(input.template, input.receipt);
-    warnings.push(...rendered.warnings);
 
     try {
       const action = await this.client.createPrintAction(
@@ -87,7 +114,7 @@ export class PointReceiptPrintService {
               subtype: 'custom',
             },
           },
-          content: rendered.content,
+          content: input.content,
         },
         randomUUID(),
       );

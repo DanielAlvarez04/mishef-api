@@ -417,6 +417,7 @@ model Organization {
 
   cashSessions          CashSession[]
   cashMovements         CashMovement[]
+  cashCuts              CashCut[]
   posDevices            PosDevice[]
   posPairings           PosPairing[]
   posDisplays           PosDisplay[]
@@ -482,6 +483,7 @@ model User {
   cashSessionsOpened            CashSession[]           @relation("CashSessionOpenedBy")
   cashSessionsClosed            CashSession[]           @relation("CashSessionClosedBy")
   cashMovements                 CashMovement[]
+  cashCuts                      CashCut[]
   posDevicesPaired              PosDevice[]             @relation("PosDevicePairedBy")
   posPairingsCreated            PosPairing[]            @relation("PosPairingCreatedBy")
   posDisplaysCreated            PosDisplay[]            @relation("PosDisplayCreatedBy")
@@ -573,6 +575,7 @@ model Branch {
   mercadoPagoTerminals  MercadoPagoTerminal[]
   cashSessions          CashSession[]
   cashMovements         CashMovement[]
+  cashCuts              CashCut[]
   dailySequences        BranchDailySequence[]
   posDevices            PosDevice[]
   posPairings           PosPairing[]
@@ -2188,6 +2191,7 @@ model CashSession {
   closedBy     User?          @relation("CashSessionClosedBy", fields: [closedById], references: [id], onDelete: SetNull)
   payments     Payment[]
   movements    CashMovement[]
+  cuts         CashCut[]
 
   @@index([organizationId, branchId, status])
   @@index([openedAt])
@@ -2212,6 +2216,32 @@ model CashMovement {
 
   @@index([sessionId])
   @@index([organizationId, createdAt])
+}
+
+/// Corte parcial de caja: foto del efectivo contado sin cerrar el turno.
+model CashCut {
+  id                 String   @id @default(cuid())
+  organizationId     String
+  branchId           String?
+  sessionId          String
+  userId             String?
+  countedCash        Decimal  @db.Decimal(12, 2)
+  expectedCash       Decimal  @db.Decimal(12, 2)
+  difference         Decimal  @db.Decimal(12, 2)
+  notes              String?
+  /// Resumen, byUser y movimientos al momento exacto del corte.
+  snapshot           Json
+  /// Clave de idempotencia para reintentos del cliente.
+  cutIdempotencyKey  String?  @unique
+  createdAt          DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  session      CashSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([sessionId, createdAt])
 }
 
 /// Consecutivo diario por sucursal para numerar los tickets de venta.

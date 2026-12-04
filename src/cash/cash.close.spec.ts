@@ -17,6 +17,10 @@ function build() {
       count: jest.fn().mockResolvedValue(0),
     },
     cashMovement: { findMany: jest.fn().mockResolvedValue([]) },
+    cashCut: {
+      findUnique: jest.fn(),
+      create: jest.fn(),
+    },
     user: { findMany: jest.fn().mockResolvedValue([]) },
     auditLog: { create: jest.fn().mockResolvedValue({}) },
     $transaction: jest.fn(),
@@ -24,7 +28,10 @@ function build() {
 
   prisma.$transaction.mockImplementation((fn: any) => fn(prisma));
 
-  const service = new CashService(prisma as unknown as PrismaService);
+  const service = new CashService(
+    prisma as unknown as PrismaService,
+    { printText: jest.fn() } as never,
+  );
 
   return { service, prisma };
 }
@@ -53,6 +60,48 @@ function session(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+describe('CashService — corte parcial ciego', () => {
+  it('guarda el corte sin cerrar la sesión y calcula la diferencia', async () => {
+    const { service, prisma } = build();
+    prisma.cashSession.findFirst.mockResolvedValue(session());
+    prisma.cashCut.create.mockImplementation(({ data }: any) =>
+      Promise.resolve({
+        id: 'cut1',
+        ...data,
+        user: null,
+        branch: null,
+        createdAt: new Date('2026-11-17T18:30:00Z'),
+      }),
+    );
+
+    const result = await service.createCut('org1', 's1', 'u1', {
+      countedCash: 480,
+      notes: 'Corte antes del cambio de turno',
+    });
+
+    expect(result.expectedCash).toBe(500);
+    expect(result.countedCash).toBe(480);
+    expect(result.difference).toBe(-20);
+    expect(result.notes).toBe('Corte antes del cambio de turno');
+    expect(prisma.cashSession.updateMany).not.toHaveBeenCalled();
+    expect(prisma.cashCut.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          sessionId: 's1',
+          countedCash: new Prisma.Decimal(480),
+          expectedCash: new Prisma.Decimal(500),
+          difference: new Prisma.Decimal(-20),
+        }),
+      }),
+    );
+    expect(prisma.auditLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'cash.cut.created' }),
+      }),
+    );
+  });
+});
 
 describe('CashService — cierre idempotente', () => {
   it('devuelve el mismo cierre al reintentar con la misma clave', async () => {

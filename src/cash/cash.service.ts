@@ -12,9 +12,17 @@ import {
   Prisma,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PointReceiptPrintService } from '../mercadopago/point-receipt-print.service';
+import {
+  buildCashCutLines,
+  cashCutPdf,
+  cashCutPointText,
+  type CashCutSnapshot,
+} from './cash-cut-ticket';
 import {
   CashMovementDto,
   CloseCashSessionDto,
+  CreateCashCutDto,
   ListCashSessionsQueryDto,
   OpenCashSessionDto,
 } from './dto/cash.dto';
@@ -24,6 +32,15 @@ const sessionInclude = {
   openedBy: { select: { id: true, name: true, username: true } },
   closedBy: { select: { id: true, name: true, username: true } },
 } satisfies Prisma.CashSessionInclude;
+
+const cashCutInclude = {
+  user: { select: { id: true, name: true, username: true } },
+  branch: { select: { id: true, name: true } },
+} satisfies Prisma.CashCutInclude;
+
+type CashCutWithRelations = Prisma.CashCutGetPayload<{
+  include: typeof cashCutInclude;
+}>;
 
 const movementInclude = {
   user: { select: { id: true, name: true, username: true } },
@@ -47,7 +64,10 @@ export type CashSessionView = ReturnType<CashService['toSessionView']>;
 
 @Injectable()
 export class CashService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly receiptPrint: PointReceiptPrintService,
+  ) {}
 
   /** Turno abierto de la sucursal activa (o de la organización si no hay). */
   async current(organizationId: string | null, branchId: string | null) {
@@ -228,6 +248,268 @@ export class CashService {
 
       throw error;
     }
+  }
+
+  /** Corte parcial ciego: guarda una foto sin cerrar el turno. */
+  async createCut(
+    organizationId: string | null,
+    sessionId: string,
+    userId: string,
+    dto: CreateCashCutDto,
+  ) {
+    const session = await this.findSession(organizationId, sessionId);
+
+    if (session.status !== CashSessionStatus.OPEN) {
+      throw new BadRequestException('La caja ya está cerrada');
+    }
+
+    const idempotencyKey = dto.idempotencyKey?.trim() || null;
+
+    if (idempotencyKey) {
+      const existing = await this.prisma.cashCut.findUnique({
+        where: { cutIdempotencyKey: idempotencyKey },
+        include: cashCutInclude,
+      });
+
+      if (existing) {
+        if (existing.sessionId !== sessionId) {
+          throw new ConflictException(
+            'La clave de idempotencia ya fue usada en otro turno',
+          );
+        }
+
+        return this.cutResult(existing);
+      }
+    }
+
+    const expected = await this.expectedCash(session.id, session.openingFloat);
+    const counted = new Prisma.Decimal(dto.countedCash).toDecimalPlaces(2);
+    const difference = counted.minus(expected).toDecimalPlaces(2);
+    const pendingReviewCount = await this.prisma.payment.count({
+      where: {
+        sessionId,
+        status: PaymentStatus.PENDING,
+        reviewRequired: true,
+      },
+    });
+    const detail = await this.detailData(session);
+    const snapshot = JSON.parse(
+      JSON.stringify({
+        session: detail.session,
+        summary: detail.summary,
+        movements: detail.movements,
+        pendingReviewCount,
+        generatedAt: new Date().toISOString(),
+      }),
+    ) as Prisma.InputJsonValue;
+
+    try {
+      const cut = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.cashCut.create({
+          data: {
+            organizationId: session.organizationId,
+            branchId: session.branchId,
+            sessionId: session.id,
+            userId,
+            countedCash: counted,
+            expectedCash: expected,
+            difference,
+            notes: dto.notes?.trim() || null,
+            snapshot,
+            cutIdempotencyKey: idempotencyKey,
+          },
+          include: cashCutInclude,
+        });
+
+        await tx.auditLog.create({
+          data: {
+            organizationId: session.organizationId,
+            userId,
+            action: 'cash.cut.created',
+            entity: 'CashCut',
+            entityId: created.id,
+            newValues: {
+              sessionId: session.id,
+              expectedCash: expected.toFixed(2),
+              countedCash: counted.toFixed(2),
+              difference: difference.toFixed(2),
+              pendingReviewCount,
+              notes: dto.notes?.trim() || null,
+            },
+          },
+        });
+
+        return created;
+      });
+
+      return this.cutResult(cut);
+    } catch (error) {
+      // Reintento concurrente del mismo corte: devuelve el que ya quedó.
+      if (idempotencyKey) {
+        const existing = await this.prisma.cashCut.findUnique({
+          where: { cutIdempotencyKey: idempotencyKey },
+          include: cashCutInclude,
+        });
+
+        if (existing) return this.cutResult(existing);
+      }
+
+      throw error;
+    }
+  }
+
+  async listCuts(organizationId: string | null, sessionId: string) {
+    const session = await this.findSession(organizationId, sessionId);
+    const cuts = await this.prisma.cashCut.findMany({
+      where: { sessionId: session.id },
+      include: cashCutInclude,
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+
+    return cuts.map((cut) => this.toCutView(cut));
+  }
+
+  async getCut(organizationId: string | null, cutId: string) {
+    const cut = await this.findCut(organizationId, cutId);
+    return this.cutResult(cut);
+  }
+
+  /** Intenta imprimir el corte en Point; el fallback de PDF lo decide la web. */
+  async printCut(organizationId: string | null, cutId: string) {
+    const cut = await this.findCut(organizationId, cutId);
+    const snapshot = cut.snapshot as unknown as CashCutSnapshot;
+    const business = await this.cutBusiness(organizationId, cut);
+    const lines = buildCashCutLines({
+      cut: this.cutTicketData(cut),
+      snapshot,
+      business,
+    });
+
+    try {
+      const result = await this.receiptPrint.printText({
+        organizationId: cut.organizationId,
+        branchId: cut.branchId,
+        content: cashCutPointText(lines),
+        reference: `cash-cut-${cut.id}`,
+      });
+
+      return {
+        printed: true,
+        terminalId: result.terminalId,
+        ticket: result.ticket,
+        warnings: result.warnings,
+      };
+    } catch (error) {
+      return {
+        printed: false,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'No se pudo imprimir en la terminal Point.',
+      };
+    }
+  }
+
+  async cutPdf(organizationId: string | null, cutId: string) {
+    const cut = await this.findCut(organizationId, cutId);
+    const snapshot = cut.snapshot as unknown as CashCutSnapshot;
+    const business = await this.cutBusiness(organizationId, cut);
+    const lines = buildCashCutLines({
+      cut: this.cutTicketData(cut),
+      snapshot,
+      business,
+    });
+
+    return {
+      buffer: await cashCutPdf(lines),
+      filename: `corte-${cut.createdAt.toISOString().slice(0, 10)}-${cut.id.slice(-6)}.pdf`,
+    };
+  }
+
+  private cutTicketData(cut: CashCutWithRelations) {
+    return {
+      id: cut.id,
+      countedCash: cut.countedCash.toNumber(),
+      expectedCash: cut.expectedCash.toNumber(),
+      difference: cut.difference.toNumber(),
+      notes: cut.notes,
+      createdAt: cut.createdAt.toISOString(),
+      user: cut.user,
+    };
+  }
+
+  private async cutBusiness(
+    organizationId: string | null,
+    cut: CashCutWithRelations,
+  ) {
+    const [organization, branch] = await Promise.all([
+      organizationId
+        ? this.prisma.organization.findUnique({
+            where: { id: organizationId },
+            select: {
+              name: true,
+              address: true,
+              fiscalProfile: { select: { rfc: true } },
+            },
+          })
+        : Promise.resolve(null),
+      cut.branchId
+        ? this.prisma.branch.findUnique({
+            where: { id: cut.branchId },
+            select: { name: true, address: true },
+          })
+        : Promise.resolve(null),
+    ]);
+
+    return {
+      name: organization?.name ?? 'Negocio',
+      rfc: organization?.fiscalProfile?.rfc ?? null,
+      address: organization?.address ?? null,
+      branchName: branch?.name ?? cut.branch?.name ?? null,
+      branchAddress: branch?.address ?? null,
+    };
+  }
+
+  private cutResult(cut: CashCutWithRelations) {
+    const snapshot = cut.snapshot as unknown as CashCutSnapshot;
+
+    return {
+      ...this.toCutView(cut),
+      summary: snapshot.summary ?? null,
+      movements: snapshot.movements ?? [],
+      pendingReviewCount: snapshot.pendingReviewCount ?? 0,
+    };
+  }
+
+  private toCutView(cut: CashCutWithRelations) {
+    return {
+      id: cut.id,
+      sessionId: cut.sessionId,
+      branchId: cut.branchId,
+      branchName: cut.branch?.name ?? null,
+      userId: cut.userId,
+      user: cut.user,
+      countedCash: cut.countedCash.toNumber(),
+      expectedCash: cut.expectedCash.toNumber(),
+      difference: cut.difference.toNumber(),
+      notes: cut.notes,
+      createdAt: cut.createdAt.toISOString(),
+    };
+  }
+
+  private async findCut(organizationId: string | null, cutId: string) {
+    const cut = await this.prisma.cashCut.findFirst({
+      where: {
+        id: cutId,
+        ...(organizationId ? { organizationId } : {}),
+      },
+      include: cashCutInclude,
+    });
+
+    if (!cut) throw new NotFoundException('Corte de caja no encontrado');
+
+    return cut;
   }
 
   async addMovement(

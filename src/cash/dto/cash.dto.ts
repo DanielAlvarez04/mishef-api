@@ -37,6 +37,24 @@ export class CloseCashSessionDto {
   idempotencyKey?: string;
 }
 
+/** Corte parcial de caja con conteo ciego. */
+export class CreateCashCutDto {
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  countedCash!: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  notes?: string;
+
+  /** Clave del cliente para reintentar el corte sin duplicarlo. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  idempotencyKey?: string;
+}
+
 /** Retiro, ingreso o gasto de efectivo del turno. */
 export class CashMovementDto {
   @IsEnum(CashMovementType)

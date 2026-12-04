@@ -5,9 +5,11 @@ import {
   Param,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtUser } from '../auth/auth.service';
@@ -20,6 +22,7 @@ import {
   CashMovementDto,
   ChargesReportQueryDto,
   CloseCashSessionDto,
+  CreateCashCutDto,
   ListCashSessionsQueryDto,
   OpenCashSessionDto,
 } from './dto/cash.dto';
@@ -107,6 +110,56 @@ export class CashController {
     @Body() dto: CloseCashSessionDto,
   ) {
     return this.cash.close(user.organizationId, id, user.sub, dto);
+  }
+
+  @ApiOperation({ summary: 'Cortes parciales de un turno' })
+  @RequirePermissions('cash:read')
+  @Get('sessions/:id/cuts')
+  cuts(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.cash.listCuts(user.organizationId, id);
+  }
+
+  @ApiOperation({ summary: 'Detalle de un corte parcial' })
+  @RequirePermissions('cash:read')
+  @Get('cuts/:id')
+  cut(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.cash.getCut(user.organizationId, id);
+  }
+
+  @ApiOperation({ summary: 'PDF de un corte parcial' })
+  @RequirePermissions('cash:read')
+  @Get('cuts/:id/pdf')
+  async cutPdf(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Res() res: Response,
+  ) {
+    const result = await this.cash.cutPdf(user.organizationId, id);
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${result.filename}"`,
+    );
+    res.send(result.buffer);
+  }
+
+  @ApiOperation({ summary: 'Imprimir un corte parcial en la terminal Point' })
+  @RequirePermissions('cash:manage')
+  @Post('cuts/:id/print')
+  printCut(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.cash.printCut(user.organizationId, id);
+  }
+
+  @ApiOperation({ summary: 'Registrar un corte parcial ciego sin cerrar caja' })
+  @RequirePermissions('cash:manage')
+  @Post('sessions/:id/cuts')
+  createCut(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: CreateCashCutDto,
+  ) {
+    return this.cash.createCut(user.organizationId, id, user.sub, dto);
   }
 
   @ApiOperation({ summary: 'Registrar retiro, ingreso o gasto de efectivo' })

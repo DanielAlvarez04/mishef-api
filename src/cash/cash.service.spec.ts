@@ -9,7 +9,10 @@ function build() {
     cashMovement: { findMany: jest.fn() },
   };
 
-  const service = new CashService(prisma as unknown as PrismaService);
+  const service = new CashService(
+    prisma as unknown as PrismaService,
+    { printText: jest.fn() } as never,
+  );
 
   return { service, prisma };
 }
