@@ -18,6 +18,13 @@ function build() {
       create: jest.fn(),
       deleteMany: jest.fn(),
     },
+    ingredientPresentation: {
+      findFirst: jest.fn(),
+      findMany: jest.fn(),
+      create: jest.fn(),
+      update: jest.fn(),
+      updateMany: jest.fn(),
+    },
     inventoryMovement: {
       findUnique: jest.fn(),
       findUniqueOrThrow: jest.fn(),
@@ -30,7 +37,11 @@ function build() {
   };
 
   const client = prisma as unknown as PrismaService;
-  const service = new InventoryService(client, new QuantityConverter(client));
+  const service = new InventoryService(
+    client,
+    new QuantityConverter(client),
+    { syncIngredient: jest.fn() } as never,
+  );
 
   return { service, prisma };
 }
@@ -45,6 +56,7 @@ function ingredient(overrides: Record<string, unknown> = {}) {
     currentStock: new Prisma.Decimal(0),
     minStock: new Prisma.Decimal(0),
     isActive: true,
+    presentations: [],
     ...overrides,
   };
 }
@@ -176,6 +188,7 @@ describe('InventoryService — ingredientes y alertas', () => {
         maxStock: new Prisma.Decimal(2000),
         unitCost: new Prisma.Decimal('0.025'),
       }),
+      include: expect.anything(),
     });
   });
 });
@@ -197,6 +210,10 @@ describe('InventoryService — ajustes', () => {
   it('rechaza un ajuste que dejaría stock negativo y no crea el movimiento', async () => {
     const { service, prisma } = build();
     prisma.ingredient.findFirst.mockResolvedValue(ingredient());
+    prisma.ingredientPresentation.findFirst.mockResolvedValue({
+      id: 'p1',
+      name: 'Principal',
+    });
     prisma.inventoryMovement.findUnique.mockResolvedValue(null);
 
     const tx = {
@@ -219,10 +236,17 @@ describe('InventoryService — ajustes', () => {
   it('convierte la cantidad a la unidad base y guarda el saldo resultante', async () => {
     const { service, prisma } = build();
     prisma.ingredient.findFirst.mockResolvedValue(ingredient());
+    prisma.ingredientPresentation.findFirst.mockResolvedValue({
+      id: 'p1',
+      name: 'Principal',
+    });
     prisma.inventoryMovement.findUnique.mockResolvedValue(null);
 
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValue([{ currentStock: '1250.5' }]),
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValueOnce([{ currentStock: '1250.5' }])
+        .mockResolvedValueOnce([{ organizationStock: '1250.5' }]),
       inventoryMovement: {
         create: jest.fn(async ({ data }) => ({
           id: 'm1',

@@ -4,9 +4,22 @@ import { UnitCode, WasteReason } from '@prisma/client';
 const DECIMAL_PATTERN = /^-?\d+(\.\d{1,6})?$/;
 
 export class CreateWasteDto {
+  /** Insumo mermado; se omite cuando la merma es de un producto. */
+  @IsOptional()
   @IsString()
   @MinLength(1)
-  ingredientId!: string;
+  ingredientId?: string;
+
+  /** Producto (artículo) mermado; se omite cuando es de un insumo. */
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  itemId?: string;
+
+  /** Presentación del insumo; si se omite se usa la predeterminada. */
+  @IsOptional()
+  @IsString()
+  presentationId?: string;
 
   /** Cantidad en la unidad indicada (positiva). */
   @IsString()

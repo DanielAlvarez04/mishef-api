@@ -7,7 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma } from '@prisma/client';
+import { PaymentMethod, Prisma } from '@prisma/client';
 import { hash, verify } from 'argon2';
 import { createHash, randomBytes } from 'node:crypto';
 
@@ -24,6 +24,7 @@ export interface DisplayState {
   total: number;
   customerName: string | null;
   tipPercent: number | null;
+  paymentMethod: PaymentMethod | null;
   confirmedAt: string | null;
   updatedAt: string;
 }
@@ -376,6 +377,7 @@ export class PosService {
         branchId,
         name: dto.name?.trim() || 'Pantalla de cliente',
         tokenHash: sha256(token),
+        token,
         createdById: userId,
       },
     });
@@ -392,22 +394,66 @@ export class PosService {
     };
   }
 
-  listDisplays(organizationId: string | null) {
+  async listDisplays(organizationId: string | null) {
     if (!organizationId) return [];
 
-    return this.prisma.posDisplay.findMany({
+    const displays = await this.prisma.posDisplay.findMany({
       where: { organizationId, isActive: true },
       select: {
         id: true,
         name: true,
         branchId: true,
         branch: { select: { name: true } },
+        token: true,
         lastSeenAt: true,
         stateUpdatedAt: true,
         createdAt: true,
       },
       orderBy: { createdAt: 'desc' },
     });
+
+    const webOrigin = (
+      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
+    ).replace(/\/$/, '');
+
+    return displays.map(({ token, ...display }) => ({
+      ...display,
+      url: token ? `${webOrigin}/display/${token}` : null,
+    }));
+  }
+
+  /**
+   * Emite un enlace nuevo para una pantalla existente.
+   *
+   * Las pantallas creadas antes de guardar el token no pueden reconstruir su
+   * URL; al regenerarla, el enlace anterior deja de funcionar.
+   */
+  async rotateDisplayToken(organizationId: string | null, id: string) {
+    const display = await this.prisma.posDisplay.findFirst({
+      where: { id, organizationId: organizationId ?? undefined, isActive: true },
+    });
+
+    if (!display) {
+      throw new NotFoundException('Pantalla no encontrada');
+    }
+
+    const token = randomBytes(24).toString('base64url');
+
+    await this.prisma.posDisplay.update({
+      where: { id: display.id },
+      data: { tokenHash: sha256(token), token },
+    });
+
+    const webOrigin = (
+      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
+    ).replace(/\/$/, '');
+
+    return {
+      id: display.id,
+      name: display.name,
+      token,
+      url: `${webOrigin}/display/${token}`,
+    };
   }
 
   async revokeDisplay(organizationId: string | null, id: string) {
@@ -474,6 +520,7 @@ export class PosService {
       total: dto.total,
       customerName: dto.customerName?.trim() || null,
       tipPercent: sameSession ? current?.tipPercent ?? null : null,
+      paymentMethod: sameSession ? current?.paymentMethod ?? null : null,
       confirmedAt: sameSession ? current?.confirmedAt ?? null : null,
       updatedAt: new Date().toISOString(),
     };
@@ -531,7 +578,10 @@ export class PosService {
   }
 
   /** El cliente confirma el pedido en la pantalla. */
-  async confirmDisplayOrder(token: string | undefined) {
+  async confirmDisplayOrder(
+    token: string | undefined,
+    paymentMethod: PaymentMethod,
+  ) {
     const display = await this.requireDisplay(token);
     const current = display.state as unknown as DisplayState | null;
 
@@ -541,6 +591,7 @@ export class PosService {
 
     const state: DisplayState = {
       ...current,
+      paymentMethod,
       confirmedAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };

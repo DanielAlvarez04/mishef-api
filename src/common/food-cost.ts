@@ -20,6 +20,8 @@ export interface FoodCostItemInput {
   id: string;
   name: string;
   price: unknown;
+  /** Costo manual para artículos sin receta. */
+  manualCost?: unknown;
   taxRate: unknown;
   isCombo: boolean;
   recipes: FoodCostRecipe[];
@@ -69,8 +71,8 @@ export function computeFoodCost(
 
     if (recipe) {
       for (const line of recipe.ingredients) {
-        if (line.isOptional) continue;
-
+        // «Opcional» significa que se puede quitar, no que falte por defecto:
+        // el costo estándar incluye la línea.
         const unitCost = line.ingredient.unitCost;
 
         if (!unitCost || Number(unitCost) <= 0) {
@@ -87,8 +89,13 @@ export function computeFoodCost(
     const netPrice = taxRate > 0 ? price / (1 + taxRate) : price;
 
     const hasRecipe = Boolean(recipe);
-    const complete = hasRecipe && missing.length === 0 && cost > 0;
-    const foodCostPct = netPrice > 0 ? cost / netPrice : 0;
+    const manualCost = item.manualCost ? Number(item.manualCost) : 0;
+    // La receta manda: el costo manual solo aplica cuando no hay receta.
+    const effectiveCost = hasRecipe ? cost : manualCost;
+    const complete = hasRecipe
+      ? missing.length === 0 && cost > 0
+      : manualCost > 0;
+    const foodCostPct = netPrice > 0 ? effectiveCost / netPrice : 0;
 
     return {
       id: item.id,
@@ -96,9 +103,9 @@ export function computeFoodCost(
       isCombo: item.isCombo,
       price: round2(price),
       netPrice: round2(netPrice),
-      cost: round2(cost),
+      cost: round2(effectiveCost),
       foodCostPct: round4(foodCostPct),
-      margin: round2(netPrice - cost),
+      margin: round2(netPrice - effectiveCost),
       marginPct: round4(1 - foodCostPct),
       hasRecipe,
       missing,

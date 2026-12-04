@@ -23,6 +23,7 @@ import { RequirePermissions } from '../common/decorators/require-permissions.dec
 import { RolesGuard } from '../common/guards/roles.guard';
 import {
   ClaimPosPairingDto,
+  ConfirmPosDisplayDto,
   CreatePosDisplayDto,
   CreatePosPairingDto,
   PosDisplayTipDto,
@@ -240,6 +241,17 @@ export class PosController {
     return this.pos.listDisplays(user.organizationId);
   }
 
+  @ApiOperation({ summary: 'Generar un enlace nuevo para una pantalla' })
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @RequirePermissions('organization:manage')
+  @Post('displays/:id/link')
+  rotateDisplayLink(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+  ) {
+    return this.pos.rotateDisplayToken(user.organizationId, id);
+  }
+
   @ApiOperation({ summary: 'Estado actual de una pantalla de cliente' })
   @UseGuards(JwtAuthGuard, RolesGuard)
   @RequirePermissions('cash:read')
@@ -288,8 +300,11 @@ export class PosController {
   @ApiOperation({ summary: 'El cliente confirma el pedido en la pantalla' })
   @Throttle({ default: { limit: 20, ttl: 60_000 } })
   @Post('display/:token/confirm')
-  displayConfirm(@Param('token') token: string) {
-    return this.pos.confirmDisplayOrder(token);
+  displayConfirm(
+    @Param('token') token: string,
+    @Body() dto: ConfirmPosDisplayDto,
+  ) {
+    return this.pos.confirmDisplayOrder(token, dto.paymentMethod);
   }
 
   private commonCookieOptions() {

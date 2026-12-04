@@ -56,6 +56,19 @@ export class RecipeIngredientInputDto {
   @IsString()
   variantId?: string | null;
 
+  /** Presentación del insumo que se consume (ej. leche deslactosada). */
+  @IsOptional()
+  @IsString()
+  presentationId?: string | null;
+
+  /**
+   * Presentación del insumo producido a la que aplica el insumo. Solo para
+   * recetas que producen un insumo (no artículos).
+   */
+  @IsOptional()
+  @IsString()
+  scopePresentationId?: string | null;
+
   /** Nombre del slot ("Leche"); si falta se usa el del insumo default. */
   @IsOptional()
   @IsString()
@@ -158,6 +171,11 @@ export class PublishRecipeDto {
 
 /** Convertir la receta en un insumo del inventario. */
 export class RecipeProductionInputDto {
+  /** Insumo producido; si se omite se busca por nombre. */
+  @IsOptional()
+  @IsString()
+  ingredientId?: string;
+
   /** Unidad visible con la que se produce el insumo. */
   @IsEnum(UnitCode)
   displayUnit!: UnitCode;

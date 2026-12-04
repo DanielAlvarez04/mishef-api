@@ -339,6 +339,20 @@ export class MercadoPagoClient {
       accept: 'application/json',
     };
 
+    // Identifican al integrador (y a la plataforma) ante Mercado Pago. Los SDK
+    // oficiales los envían en todas las llamadas; Checkout Pro los lee de la
+    // cabecera, mientras que Orders además acepta `integration_data`.
+    const integratorId = this.config.get<string>('MP_INTEGRATOR_ID')?.trim();
+    const platformId = this.config.get<string>('MP_PLATFORM_ID')?.trim();
+
+    if (integratorId) {
+      headers['x-integrator-id'] = integratorId;
+    }
+
+    if (platformId) {
+      headers['x-platform-id'] = platformId;
+    }
+
     if (options.body !== undefined) {
       headers['content-type'] = 'application/json';
     }

@@ -4,6 +4,7 @@ import {
   IsArray,
   IsBoolean,
   IsEnum,
+  IsInt,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -60,9 +61,19 @@ export class ImportIngredientRowDto {
 const DECIMAL_PATTERN = /^-?\d{1,9}(\.\d{1,6})?$/;
 
 export class IngredientPosPresentationDto {
+  /** Presentación de inventario que respalda la variante. */
+  @IsOptional()
+  @IsString()
+  presentationId?: string;
+
+  /** El precio se editó y debe conservarse al cambiar el extra global. */
+  @IsOptional()
+  @IsBoolean()
+  priceOverridden?: boolean;
+
   @IsString()
   @MinLength(1)
-  @MaxLength(80)
+  @MaxLength(120)
   name!: string;
 
   @IsNumber({ maxDecimalPlaces: 2 })
@@ -98,11 +109,71 @@ export class IngredientPosDto {
   presentations?: IngredientPosPresentationDto[];
 }
 
+export class IngredientPresentationInputDto {
+  /** Id existente; ausente en presentaciones nuevas. */
+  @IsOptional()
+  @IsString()
+  id?: string;
+
+  @IsString()
+  @MinLength(1)
+  @MaxLength(120)
+  name!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(60)
+  sku?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  isActive?: boolean;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  sortOrder?: number;
+
+  /** Valores en la unidad visible; `null` = hereda del insumo. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 6 })
+  @Min(0)
+  unitCost?: number | null;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 4 })
+  @Min(0)
+  minStock?: number | null;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 4 })
+  @Min(0)
+  maxStock?: number | null;
+
+  @IsOptional()
+  @IsString()
+  locationId?: string | null;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  extraPrice?: number;
+}
+
 export class CreateIngredientDto {
   @IsString()
   @MinLength(2)
   @MaxLength(120)
   name!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  notes?: string;
 
   /**
    * Unidad con la que el usuario captura las cantidades. Se guarda como
@@ -141,6 +212,14 @@ export class CreateIngredientDto {
   @IsNumber({ maxDecimalPlaces: 4 })
   @Min(0)
   currentStock?: number;
+
+  /** Presentaciones iniciales; si se omite se crea «Principal». */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => IngredientPresentationInputDto)
+  presentations?: IngredientPresentationInputDto[];
 
   /** Publica el insumo como artículo vendible en el POS. */
   @IsOptional()
@@ -235,6 +314,11 @@ export class UpdateIngredientDto {
   name?: string;
 
   @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  notes?: string;
+
+  @IsOptional()
   @IsEnum(UnitCode)
   displayUnit?: UnitCode;
 
@@ -269,12 +353,25 @@ export class UpdateIngredientDto {
   @IsOptional()
   @IsBoolean()
   isActive?: boolean;
+
+  /** Lista completa de presentaciones del insumo. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => IngredientPresentationInputDto)
+  presentations?: IngredientPresentationInputDto[];
 }
 
 export class CreateAdjustmentDto {
   @IsString()
   @MinLength(1)
   ingredientId!: string;
+
+  /** Presentación del insumo; si se omite se usa la predeterminada. */
+  @IsOptional()
+  @IsString()
+  presentationId?: string;
 
   /**
    * Cantidad con signo en la unidad base del ingrediente (o en `unit`).

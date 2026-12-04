@@ -12,6 +12,7 @@ import { RecipesController } from './recipes.controller';
 import { RecipesService } from './recipes.service';
 import { CatalogImportService } from './catalog-import.service';
 import { IngredientQuantitiesService } from './ingredient-quantities.service';
+import { IngredientOptionGroupsService } from './ingredient-option-groups.service';
 import { UnitsController } from './units.controller';
 
 @Module({
@@ -32,7 +33,8 @@ import { UnitsController } from './units.controller';
     RecipesService,
     CatalogImportService,
     IngredientQuantitiesService,
+    IngredientOptionGroupsService,
   ],
-  exports: [CatalogEntriesService],
+  exports: [CatalogEntriesService, IngredientOptionGroupsService],
 })
 export class CatalogModule {}

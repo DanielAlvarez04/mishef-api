@@ -44,6 +44,7 @@ export class RecipesController {
     @Query('includeInactive') includeInactive?: string,
     @Query('publication') publication?: string,
     @Query('producesIngredient') producesIngredient?: string,
+    @Query('producesIngredientId') producesIngredientId?: string,
   ) {
     const filters: RecipeFilters = {
       search,
@@ -54,6 +55,7 @@ export class RecipesController {
           ? publication
           : undefined,
       producesIngredient: producesIngredient === 'true',
+      producesIngredientId,
     };
 
     return this.recipes.list(user.organizationId, filters);

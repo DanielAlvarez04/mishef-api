@@ -7,6 +7,7 @@ import {
 import {
   CategoryKind,
   InventoryMovementType,
+  MediaKind,
   Prisma,
   UnitCode,
 } from '@prisma/client';
@@ -15,6 +16,7 @@ import { isEmptyPatch, sameDecimal } from '../common/patch';
 import { QuantityConverter } from '../common/quantity-converter.service';
 import { categoryInitials } from '../common/sku';
 import { CORE_CATEGORIES } from '../catalog/core-categories';
+import { IngredientOptionGroupsService } from '../catalog/ingredient-option-groups.service';
 import {
   canonicalFactor,
   canonicalUnit,
@@ -32,6 +34,8 @@ import {
   CreateIngredientDto,
   ImportIngredientRowDto,
   IngredientPosDto,
+  IngredientPosPresentationDto,
+  IngredientPresentationInputDto,
   UpdateIngredientDto,
 } from './dto/inventory.dto';
 
@@ -76,6 +80,7 @@ export class InventoryService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly quantities: QuantityConverter,
+    private readonly ingredientOptionGroups: IngredientOptionGroupsService,
   ) {}
 
   async listIngredients(
@@ -102,6 +107,30 @@ export class InventoryService {
         },
         category: { select: { id: true, name: true, isCore: true } },
         location: { select: { id: true, name: true, isCore: true } },
+        presentations: {
+          orderBy: [{ isDefault: 'desc' }, { sortOrder: 'asc' }, { name: 'asc' }],
+          include: {
+            location: { select: { id: true, name: true, isCore: true } },
+            ...(filters.includeBranchStocks
+              ? {
+                  branchStocks: {
+                    select: {
+                      branchId: true,
+                      quantity: true,
+                      branch: { select: { id: true, name: true } },
+                    },
+                  },
+                }
+              : branchId
+                ? {
+                    branchStocks: {
+                      where: { branchId },
+                      select: { branchId: true, quantity: true },
+                    },
+                  }
+                : {}),
+          },
+        },
         ...(filters.includeBranchStocks
           ? {
               branchStocks: {
@@ -123,6 +152,36 @@ export class InventoryService {
       },
       orderBy: { name: 'asc' },
     });
+
+    const presentationIds = ingredients.flatMap((ingredient) =>
+      ingredient.presentations.map((presentation) => presentation.id),
+    );
+    const presentationAssets =
+      organizationId && presentationIds.length > 0
+        ? await this.prisma.mediaAsset.findMany({
+            where: {
+              organizationId,
+              entityType: 'INGREDIENT_PRESENTATION',
+              entityId: { in: presentationIds },
+              kind: MediaKind.IMAGE,
+            },
+            orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+            select: { id: true, entityId: true, url: true },
+          })
+        : [];
+    const presentationImageByEntity = new Map<
+      string,
+      { id: string; url: string }
+    >();
+
+    for (const asset of presentationAssets) {
+      if (!presentationImageByEntity.has(asset.entityId)) {
+        presentationImageByEntity.set(asset.entityId, {
+          id: asset.id,
+          url: asset.url,
+        });
+      }
+    }
 
     return ingredients
       .map((ingredient) => {
@@ -168,6 +227,75 @@ export class InventoryService {
             ingredient.unitCost == null
               ? null
               : toDisplayCost(ingredient.unitCost, displayUnit),
+          presentations: ingredient.presentations.map((presentation) => {
+            const presentationBranchStocks =
+              (
+                presentation as {
+                  branchStocks?: Array<{
+                    branchId: string;
+                    quantity: Prisma.Decimal;
+                    branch?: { id: string; name: string };
+                  }>;
+                }
+              ).branchStocks ?? [];
+            const presentationBranchStock = branchId
+              ? presentationBranchStocks.find(
+                  (row) => row.branchId === branchId,
+                )?.quantity
+              : undefined;
+            const presentationStock = branchId
+              ? (presentationBranchStock ?? new Prisma.Decimal(0))
+              : presentation.organizationStock;
+            const presentationMin =
+              presentation.minStock ?? ingredient.minStock;
+            const presentationMax =
+              presentation.maxStock ?? ingredient.maxStock;
+            const presentationCost =
+              presentation.unitCost ?? ingredient.unitCost;
+            const presentationLocation =
+              presentation.location ?? ingredient.location;
+            const presentationImage =
+              presentationImageByEntity.get(presentation.id) ?? null;
+
+            return {
+              id: presentation.id,
+              name: presentation.name,
+              sku: presentation.sku,
+              isDefault: presentation.isDefault,
+              isActive: presentation.isActive,
+              sortOrder: presentation.sortOrder,
+              imageUrl: presentationImage?.url ?? null,
+              imageAssetId: presentationImage?.id ?? null,
+              currentStock: fromCanonicalQuantity(
+                presentationStock,
+                displayUnit,
+              ),
+              organizationStock: fromCanonicalQuantity(
+                presentation.organizationStock,
+                displayUnit,
+              ),
+              minStock: fromCanonicalQuantity(
+                presentationMin,
+                displayUnit,
+              ),
+              maxStock:
+                presentationMax == null
+                  ? null
+                  : fromCanonicalQuantity(presentationMax, displayUnit),
+              unitCost:
+                presentationCost == null
+                  ? null
+                  : toDisplayCost(presentationCost, displayUnit),
+              location: presentationLocation,
+              extraPrice: presentation.extraPrice.toFixed(2),
+              isLowStock: presentationStock.lte(presentationMin),
+              branchStocks: presentationBranchStocks.map((row) => ({
+                branchId: row.branchId,
+                ...(row.branch ? { branch: row.branch } : {}),
+                quantity: fromCanonicalQuantity(row.quantity, displayUnit),
+              })),
+            };
+          }),
           branchStocks: branchStocks.map((row) => ({
             branchId: row.branchId,
             ...(row.branch ? { branch: row.branch } : {}),
@@ -206,11 +334,48 @@ export class InventoryService {
     const initialStock = toCanonicalQuantity(dto.currentStock ?? 0, displayUnit);
     const minStock = toCanonicalQuantity(dto.minStock ?? 0, displayUnit);
 
+    const presentationInputs: IngredientPresentationInputDto[] =
+      dto.presentations && dto.presentations.length > 0
+        ? dto.presentations
+        : [{ name: 'Principal', isDefault: true, isActive: true }];
+    const defaultIndex = Math.max(
+      0,
+      presentationInputs.findIndex((row) => row.isDefault),
+    );
+    const presentationNames = new Set<string>();
+
+    for (const [index, row] of presentationInputs.entries()) {
+      const name = row.name.trim();
+
+      if (!name) {
+        throw new BadRequestException(
+          'Cada presentación necesita un nombre',
+        );
+      }
+
+      const key = name.toLowerCase();
+      if (presentationNames.has(key)) {
+        throw new BadRequestException(
+          `La presentación «${name}» está repetida`,
+        );
+      }
+      presentationNames.add(key);
+      row.name = name;
+      row.isDefault = index === defaultIndex;
+    }
+
+    if (!presentationInputs.some((row) => row.isActive !== false)) {
+      throw new BadRequestException(
+        'El insumo necesita al menos una presentación activa',
+      );
+    }
+
     const ingredient = await this.prisma.$transaction(async (tx) => {
       const created = await tx.ingredient.create({
         data: {
           organizationId,
           name,
+          notes: dto.notes?.trim() || null,
           sku,
           baseUnit,
           displayUnit,
@@ -227,6 +392,48 @@ export class InventoryService {
           locationId: location?.id ?? null,
         },
       });
+
+      let presentation:
+        | Awaited<ReturnType<typeof tx.ingredientPresentation.create>>
+        | null = null;
+
+      for (const [index, row] of presentationInputs.entries()) {
+        const isDefault = index === defaultIndex;
+        const createdPresentation = await tx.ingredientPresentation.create({
+          data: {
+            organizationId,
+            ingredientId: created.id,
+            name: row.name,
+            sku: row.sku?.trim() || null,
+            isDefault,
+            isActive: row.isActive ?? true,
+            sortOrder: row.sortOrder ?? index,
+            organizationStock: isDefault ? initialStock : new Prisma.Decimal(0),
+            unitCost:
+              row.unitCost === undefined || row.unitCost === null
+                ? null
+                : toCanonicalCost(row.unitCost, displayUnit),
+            minStock:
+              row.minStock === undefined || row.minStock === null
+                ? null
+                : toCanonicalQuantity(row.minStock, displayUnit),
+            maxStock:
+              row.maxStock === undefined || row.maxStock === null
+                ? null
+                : toCanonicalQuantity(row.maxStock, displayUnit),
+            locationId: row.locationId ?? null,
+            extraPrice: new Prisma.Decimal(row.extraPrice ?? 0),
+          },
+        });
+
+        if (isDefault) presentation = createdPresentation;
+      }
+
+      if (!presentation) {
+        throw new BadRequestException(
+          'El insumo necesita una presentación principal',
+        );
+      }
 
       if (initialStock.gt(0)) {
         if (!organizationId) {
@@ -248,6 +455,13 @@ export class InventoryService {
               quantity: initialStock,
             },
           });
+          await tx.ingredientPresentationStock.create({
+            data: {
+              branchId,
+              presentationId: presentation.id,
+              quantity: initialStock,
+            },
+          });
         }
 
         await tx.inventoryMovement.create({
@@ -255,7 +469,9 @@ export class InventoryService {
             organizationId,
             branchId,
             ingredientId: created.id,
+            presentationId: presentation.id,
             ingredientName: name,
+            presentationName: presentation.name,
             displayUnit,
             userId,
             type: InventoryMovementType.ADJUSTMENT,
@@ -283,7 +499,21 @@ export class InventoryService {
         );
       }
 
-      return tx.ingredient.findUniqueOrThrow({ where: { id: created.id } });
+      return tx.ingredient.findUniqueOrThrow({
+        where: { id: created.id },
+        include: {
+          presentations: {
+            select: {
+              id: true,
+              name: true,
+              isDefault: true,
+              isActive: true,
+              sortOrder: true,
+            },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+          },
+        },
+      });
     });
 
     return this.withFlags(ingredient);
@@ -319,10 +549,15 @@ export class InventoryService {
       categoryId: soldItem.categoryId,
       price: basePrice,
       taxRate: soldItem.taxRate === null ? null : Number(soldItem.taxRate),
-      presentations: soldItem.variants.map((variant) => ({
-        name: variant.name,
-        price: basePrice + Number(variant.priceAdjust),
-      })),
+      presentations: soldItem.variants
+        .filter((variant) => variant.isActive)
+        .map((variant) => ({
+          presentationId: variant.presentationId,
+          name: variant.name,
+          price: basePrice + Number(variant.priceAdjust),
+          priceAdjust: Number(variant.priceAdjust),
+          priceOverridden: variant.priceOverridden,
+        })),
     };
   }
 
@@ -403,35 +638,20 @@ export class InventoryService {
         });
       }
 
-      const currentVariants = ingredient.soldItem?.variants ?? [];
+      // Las variantes se derivan de las presentaciones del insumo. Los precios
+      // que el usuario editó se conservan como excepción.
+      await this.ingredientOptionGroups.syncSoldItemVariants(
+        tx,
+        organizationId,
+        ingredient.id,
+      );
 
-      if (currentVariants.length > 0) {
-        const used = await tx.orderItem.count({
-          where: { itemVariantId: { in: currentVariants.map((v) => v.id) } },
-        });
-
-        if (used > 0) {
-          throw new BadRequestException(
-            'No se pueden cambiar las presentaciones: ya tienen ventas asociadas',
-          );
-        }
-
-        await tx.itemVariant.deleteMany({ where: { itemId } });
-      }
-
-      const presentations = pos.presentations ?? [];
-
-      if (presentations.length > 0) {
-        await tx.itemVariant.createMany({
-          data: presentations.map((presentation, index) => ({
-            itemId,
-            name: presentation.name.trim(),
-            priceAdjust: new Prisma.Decimal(presentation.price).minus(basePrice),
-            isPrimary: index === 0,
-            sortOrder: index,
-          })),
-        });
-      }
+      await this.applyPosPresentationPrices(
+        tx,
+        ingredient.id,
+        basePrice,
+        pos.presentations,
+      );
 
       return { itemId };
     });
@@ -792,6 +1012,11 @@ export class InventoryService {
     const data: Prisma.IngredientUncheckedUpdateInput = {};
 
     if (name !== undefined && name !== ingredient.name) data.name = name;
+    if (dto.notes !== undefined) {
+      const notes = dto.notes.trim() || null;
+
+      if (notes !== ingredient.notes) data.notes = notes;
+    }
     if (dto.displayUnit !== undefined && dto.displayUnit !== ingredient.displayUnit) {
       data.displayUnit = dto.displayUnit;
     }
@@ -820,14 +1045,229 @@ export class InventoryService {
       data.isActive = dto.isActive;
     }
 
-    if (isEmptyPatch(data)) {
+    if (isEmptyPatch(data) && dto.presentations === undefined) {
       return this.withFlags(ingredient);
+    }
+
+    if (dto.presentations !== undefined) {
+      if (dto.presentations.length === 0) {
+        throw new BadRequestException(
+          'El insumo debe conservar al menos una presentación',
+        );
+      }
+
+      const presentations = dto.presentations;
+
+      await this.prisma.$transaction(async (tx) => {
+        if (!isEmptyPatch(data)) {
+          await tx.ingredient.update({
+            where: { id: ingredient.id },
+            data,
+          });
+        }
+
+        const current = await tx.ingredientPresentation.findMany({
+          where: { ingredientId: ingredient.id },
+        });
+        const currentById = new Map(current.map((row) => [row.id, row]));
+        const seen = new Set<string>();
+        let hasDefault = false;
+
+        for (const [index, row] of presentations.entries()) {
+          const name = row.name.trim();
+
+          if (!name) {
+            throw new BadRequestException(
+              'Cada presentación necesita un nombre',
+            );
+          }
+
+          const key = name.toLowerCase();
+          if (seen.has(key)) {
+            throw new BadRequestException(
+              `La presentación «${name}» está repetida`,
+            );
+          }
+          seen.add(key);
+
+          const isDefault = !hasDefault && (row.isDefault ?? index === 0);
+          if (isDefault) hasDefault = true;
+
+          const values = {
+            name,
+            sku: row.sku?.trim() || null,
+            isActive: row.isActive ?? true,
+            isDefault,
+            sortOrder: row.sortOrder ?? index,
+            ...(row.unitCost === undefined
+              ? {}
+              : {
+                  unitCost:
+                    row.unitCost === null
+                      ? null
+                      : toCanonicalCost(row.unitCost, displayUnit),
+                }),
+            ...(row.minStock === undefined
+              ? {}
+              : {
+                  minStock:
+                    row.minStock === null
+                      ? null
+                      : toCanonicalQuantity(row.minStock, displayUnit),
+                }),
+            ...(row.maxStock === undefined
+              ? {}
+              : {
+                  maxStock:
+                    row.maxStock === null
+                      ? null
+                      : toCanonicalQuantity(row.maxStock, displayUnit),
+                }),
+            ...(row.locationId === undefined
+              ? {}
+              : { locationId: row.locationId || null }),
+            ...(row.extraPrice === undefined
+              ? {}
+              : { extraPrice: new Prisma.Decimal(row.extraPrice) }),
+          };
+
+          if (row.id && currentById.has(row.id)) {
+            await tx.ingredientPresentation.update({
+              where: { id: row.id },
+              data: values,
+            });
+          } else {
+            await tx.ingredientPresentation.create({
+              data: {
+                organizationId: ingredient.organizationId,
+                ingredientId: ingredient.id,
+                ...values,
+              },
+            });
+          }
+        }
+
+        const keptIds = presentations
+          .map((row) => row.id)
+          .filter((id): id is string => Boolean(id));
+
+        await tx.ingredientPresentation.updateMany({
+          where: {
+            ingredientId: ingredient.id,
+            ...(keptIds.length > 0 ? { id: { notIn: keptIds } } : {}),
+          },
+          data: { isActive: false, isDefault: false },
+        });
+
+        if (!hasDefault) {
+          const first = await tx.ingredientPresentation.findFirst({
+            where: { ingredientId: ingredient.id, isActive: true },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+          });
+
+          if (!first) {
+            throw new BadRequestException(
+              'El insumo debe conservar una presentación activa',
+            );
+          }
+
+          await tx.ingredientPresentation.update({
+            where: { id: first.id },
+            data: { isDefault: true },
+          });
+        }
+
+        // Una presentación que sale de la lista no debe llevarse stock: el
+        // total del insumo no cambia, así que su existencia pasa a la
+        // presentación principal.
+        const removedRows = current.filter(
+          (row) => !keptIds.includes(row.id),
+        );
+
+        if (removedRows.length > 0) {
+          const target = await tx.ingredientPresentation.findFirst({
+            where: {
+              ingredientId: ingredient.id,
+              isDefault: true,
+              isActive: true,
+            },
+            select: { id: true },
+          });
+
+          if (target) {
+            for (const row of removedRows) {
+              if (row.id === target.id) continue;
+
+              await tx.$executeRaw`
+                UPDATE "IngredientPresentation"
+                SET "organizationStock" = "organizationStock" + CAST(${row.organizationStock.toString()} AS numeric),
+                    "updatedAt" = NOW()
+                WHERE "id" = ${target.id}
+              `;
+
+              await tx.$executeRaw`
+                INSERT INTO "IngredientPresentationStock" ("id", "presentationId", "branchId", "quantity", "createdAt", "updatedAt")
+                SELECT gen_random_uuid()::text, ${target.id}, "branchId", "quantity", NOW(), NOW()
+                FROM "IngredientPresentationStock"
+                WHERE "presentationId" = ${row.id}
+                ON CONFLICT ("presentationId", "branchId") DO UPDATE
+                SET "quantity" = "IngredientPresentationStock"."quantity" + EXCLUDED."quantity",
+                    "updatedAt" = NOW()
+              `;
+
+              await tx.$executeRaw`
+                DELETE FROM "IngredientPresentationStock"
+                WHERE "presentationId" = ${row.id}
+              `;
+
+              await tx.ingredientPresentation.update({
+                where: { id: row.id },
+                data: { organizationStock: new Prisma.Decimal(0) },
+              });
+            }
+          }
+        }
+
+        await this.ingredientOptionGroups.syncIngredient(
+          tx,
+          ingredient.organizationId,
+          ingredient.id,
+        );
+      });
+
+      const refreshed = await this.prisma.ingredient.findUniqueOrThrow({
+        where: { id: ingredient.id },
+        include: {
+          presentations: {
+            select: { id: true, name: true, isDefault: true, isActive: true, sortOrder: true },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+          },
+        },
+      });
+
+      return this.withFlags(refreshed);
     }
 
     const updated = await this.prisma.ingredient.update({
       where: { id: ingredient.id },
       data,
+      include: {
+        presentations: {
+          select: { id: true, name: true, isDefault: true, isActive: true, sortOrder: true },
+          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        },
+      },
     });
+
+    if (data.name !== undefined) {
+      await this.prisma.$transaction((tx) =>
+        this.ingredientOptionGroups.syncIngredient(
+          tx,
+          ingredient.organizationId,
+          ingredient.id,
+        ),
+      );
+    }
 
     return this.withFlags(updated);
   }
@@ -1273,6 +1713,27 @@ export class InventoryService {
       );
     }
 
+    const presentation = dto.presentationId
+      ? await this.prisma.ingredientPresentation.findFirst({
+          where: {
+            id: dto.presentationId,
+            ingredientId: ingredient.id,
+            ...(organizationId ? { organizationId } : {}),
+            isActive: true,
+          },
+        })
+      : await this.prisma.ingredientPresentation.findFirst({
+          where: {
+            ingredientId: ingredient.id,
+            isDefault: true,
+            isActive: true,
+          },
+        });
+
+    if (!presentation) {
+      throw new BadRequestException('La presentación del insumo no existe');
+    }
+
     // Costo de compra: llega en la unidad visible y se guarda en la canónica,
     // igual que `unitCost` del insumo.
     const canonicalCost =
@@ -1295,26 +1756,39 @@ export class InventoryService {
       }
 
       const movement = await this.prisma.$transaction(async (tx) => {
-        const stockAfter = branchId
-          ? await this.applyBranchDelta(
-              tx,
-              organizationId,
-              ingredient.id,
-              branchId,
-              quantity,
-            )
-          : await this.applyOrganizationDelta(
-              tx,
-              organizationId,
-              ingredient.id,
-              quantity,
-            );
+        if (branchId) {
+          await this.applyBranchDelta(
+            tx,
+            organizationId,
+            ingredient.id,
+            branchId,
+            quantity,
+          );
+        } else {
+          await this.applyOrganizationDelta(
+            tx,
+            organizationId,
+            ingredient.id,
+            quantity,
+          );
+        }
 
-        // Una entrada con costo es una compra: el insumo pasa a valer eso. Es
-        // lo que alimenta el food cost “con la última compra”.
+        const stockAfter = await this.applyPresentationDelta(
+          tx,
+          presentation.id,
+          branchId,
+          quantity,
+        );
+
+        // Una entrada con costo es una compra: el insumo y la presentación
+        // pasan a valer eso. Es lo que alimenta el food cost.
         if (canonicalCost && quantity.greaterThan(0)) {
           await tx.ingredient.update({
             where: { id: ingredient.id },
+            data: { unitCost: canonicalCost },
+          });
+          await tx.ingredientPresentation.update({
+            where: { id: presentation.id },
             data: { unitCost: canonicalCost },
           });
         }
@@ -1324,7 +1798,9 @@ export class InventoryService {
             organizationId,
             branchId,
             ingredientId: ingredient.id,
+            presentationId: presentation.id,
             ingredientName: ingredient.name,
+            presentationName: presentation.name,
             displayUnit: ingredient.displayUnit,
             userId,
             type: InventoryMovementType.ADJUSTMENT,
@@ -1369,6 +1845,76 @@ export class InventoryService {
    * El total del ingrediente (`Ingredient.currentStock`) se mueve en paralelo
    * para que los reportes consolidados sigan siendo correctos.
    */
+  /** Aplica el delta al stock de la presentación, por sucursal o global. */
+  private async applyPresentationDelta(
+    tx: Prisma.TransactionClient,
+    presentationId: string,
+    branchId: string | null,
+    delta: Prisma.Decimal,
+  ): Promise<Prisma.Decimal> {
+    const amount = delta.toString();
+
+    if (branchId) {
+      await tx.$executeRaw`
+        INSERT INTO "IngredientPresentationStock" ("id", "presentationId", "branchId", "quantity", "createdAt", "updatedAt")
+        VALUES (gen_random_uuid()::text, ${presentationId}, ${branchId}, 0, NOW(), NOW())
+        ON CONFLICT ("presentationId", "branchId") DO NOTHING
+      `;
+
+      const rows = await tx.$queryRaw<Array<{ quantity: Prisma.Decimal }>>`
+        UPDATE "IngredientPresentationStock"
+        SET "quantity" = "quantity" + CAST(${amount} AS numeric),
+            "updatedAt" = NOW()
+        WHERE "presentationId" = ${presentationId}
+          AND "branchId" = ${branchId}
+          AND "quantity" + CAST(${amount} AS numeric) >= 0
+        RETURNING "quantity"
+      `;
+
+      if (rows.length === 0) {
+        throw new BadRequestException(
+          'El ajuste dejaría el stock de la presentación en negativo',
+        );
+      }
+
+      const updated = await tx.$queryRaw<Array<{ organizationStock: Prisma.Decimal }>>`
+        UPDATE "IngredientPresentation"
+        SET "organizationStock" = "organizationStock" + CAST(${amount} AS numeric),
+            "updatedAt" = NOW()
+        WHERE "id" = ${presentationId}
+          AND "organizationStock" + CAST(${amount} AS numeric) >= 0
+        RETURNING "organizationStock"
+      `;
+
+      if (updated.length === 0) {
+        throw new BadRequestException(
+          'El ajuste dejaría el stock consolidado en negativo',
+        );
+      }
+
+      return new Prisma.Decimal(rows[0].quantity);
+    }
+
+    const rows = await tx.$queryRaw<
+      Array<{ organizationStock: Prisma.Decimal }>
+    >`
+      UPDATE "IngredientPresentation"
+      SET "organizationStock" = "organizationStock" + CAST(${amount} AS numeric),
+          "updatedAt" = NOW()
+      WHERE "id" = ${presentationId}
+        AND "organizationStock" + CAST(${amount} AS numeric) >= 0
+      RETURNING "organizationStock"
+    `;
+
+    if (rows.length === 0) {
+      throw new BadRequestException(
+        'El ajuste dejaría el stock de la presentación en negativo',
+      );
+    }
+
+    return new Prisma.Decimal(rows[0].organizationStock);
+  }
+
   private async applyBranchDelta(
     tx: Prisma.TransactionClient,
     organizationId: string,
@@ -1810,6 +2356,12 @@ export class InventoryService {
   private async getIngredient(organizationId: string | null, id: string) {
     const ingredient = await this.prisma.ingredient.findFirst({
       where: { id, ...(organizationId ? { organizationId } : {}) },
+      include: {
+        presentations: {
+          select: { id: true, name: true, isDefault: true, isActive: true, sortOrder: true },
+          orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+        },
+      },
     });
 
     if (!ingredient) {
@@ -2006,26 +2558,95 @@ export class InventoryService {
       },
     });
 
-    const presentations = pos.presentations ?? [];
-
-    if (presentations.length > 0) {
-      await tx.itemVariant.createMany({
-        data: presentations.map((presentation, index) => ({
-          itemId: item.id,
-          name: presentation.name.trim(),
-          priceAdjust: new Prisma.Decimal(presentation.price).minus(basePrice),
-          isPrimary: index === 0,
-          sortOrder: index,
-        })),
-      });
-    }
-
     await tx.ingredient.update({
       where: { id: ingredient.id },
       data: { soldItemId: item.id },
     });
 
+    await this.ingredientOptionGroups.syncSoldItemVariants(
+      tx,
+      organizationId,
+      ingredient.id,
+    );
+
+    await this.applyPosPresentationPrices(
+      tx,
+      ingredient.id,
+      basePrice,
+      pos.presentations,
+    );
+
     return item.id;
+  }
+
+  /**
+   * Aplica los precios que el usuario editó en las variantes. El resto sigue
+   * el extra global de su presentación.
+   */
+  private async applyPosPresentationPrices(
+    tx: Prisma.TransactionClient,
+    ingredientId: string,
+    basePrice: Prisma.Decimal,
+    presentations?: IngredientPosPresentationDto[],
+  ) {
+    if (!presentations || presentations.length === 0) return;
+
+    const ingredient = await tx.ingredient.findUnique({
+      where: { id: ingredientId },
+      select: {
+        soldItemId: true,
+        presentations: { select: { id: true, name: true } },
+      },
+    });
+
+    if (!ingredient?.soldItemId) return;
+
+    const variants = await tx.itemVariant.findMany({
+      where: { itemId: ingredient.soldItemId },
+    });
+
+    for (const row of presentations) {
+      if (!row.priceOverridden) continue;
+
+      const presentation =
+        (row.presentationId
+          ? ingredient.presentations.find(
+              (candidate) => candidate.id === row.presentationId,
+            )
+          : undefined) ??
+        ingredient.presentations.find(
+          (candidate) =>
+            candidate.name.trim().toLowerCase() ===
+            row.name.trim().toLowerCase(),
+        );
+
+      if (!presentation) continue;
+
+      const variant =
+        variants.find(
+          (candidate) => candidate.presentationId === presentation.id,
+        ) ??
+        variants.find(
+          (candidate) =>
+            candidate.name.trim().toLowerCase() ===
+            presentation.name.trim().toLowerCase(),
+        );
+
+      if (!variant) continue;
+
+      const adjust = new Prisma.Decimal(row.price).minus(basePrice);
+
+      if (!adjust.equals(variant.priceAdjust) || !variant.priceOverridden) {
+        await tx.itemVariant.update({
+          where: { id: variant.id },
+          data: {
+            presentationId: variant.presentationId ?? presentation.id,
+            priceAdjust: adjust,
+            priceOverridden: true,
+          },
+        });
+      }
+    }
   }
 
   private withFlags<T extends { currentStock: Prisma.Decimal; minStock: Prisma.Decimal }>(

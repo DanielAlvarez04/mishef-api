@@ -68,6 +68,11 @@ function buildTx() {
         },
       ]),
     },
+    ingredientPresentation: {
+      findFirst: jest
+        .fn()
+        .mockResolvedValue({ id: 'presentation1', name: 'Principal' }),
+    },
     inventoryMovement: {
       findUnique: jest.fn().mockImplementation(({ where }) =>
         keys.has(where.dedupeKey) ? { id: 'movement-existing' } : null,

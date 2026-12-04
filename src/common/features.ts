@@ -89,7 +89,7 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     label: "Asistencia",
     group: "application",
     path: "/attendance",
-    default: true,
+    default: false,
   },
   {
     key: "waste",

@@ -13,6 +13,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { IngredientQuantitiesService } from './ingredient-quantities.service';
+import { IngredientOptionGroupsService } from './ingredient-option-groups.service';
 import { fromCanonicalQuantity, toCanonicalQuantity, toMoney } from '../common/units';
 import { isEmptyPatch, sameDecimal } from '../common/patch';
 import { computeFoodCost } from '../common/food-cost';
@@ -48,6 +49,50 @@ import {
 import { isNoPriceOptionGroup } from './option-presets';
 import { invalidateGlobalMenu } from './global-menu-cache';
 
+const itemOptionGroupsInclude = {
+  orderBy: { sortOrder: 'asc' as const },
+  include: {
+    group: {
+      select: {
+        id: true,
+        name: true,
+        isActive: true,
+        description: true,
+        ingredientId: true,
+      },
+    },
+    values: {
+      orderBy: [
+        { sortOrder: 'asc' as const },
+        { value: { name: 'asc' as const } },
+      ],
+      include: {
+        value: {
+          select: {
+            id: true,
+            name: true,
+            kitchenLabel: true,
+            presentationId: true,
+            isNoOption: true,
+            isActive: true,
+          },
+        },
+        effects: {
+          select: {
+            id: true,
+            action: true,
+            recipeIngredientId: true,
+            replacesIngredientId: true,
+            ingredientId: true,
+            presentationId: true,
+            quantity: true,
+          },
+        },
+      },
+    },
+  },
+};
+
 const itemListInclude = {
   catalogEntry: {
     select: { id: true, imageKey: true, imageUrl: true, imageVariants: true, imageName: true },
@@ -67,7 +112,14 @@ const itemListInclude = {
   comboComponents: {
     include: {
       componentItem: {
-        select: { id: true, name: true, price: true, isActive: true },
+        select: {
+          id: true,
+          name: true,
+          price: true,
+          isActive: true,
+          manualCost: true,
+          optionGroups: itemOptionGroupsInclude,
+        },
       },
       variant: { select: { id: true, name: true, priceAdjust: true } },
     },
@@ -88,35 +140,7 @@ const itemListInclude = {
     },
     orderBy: { variantId: 'asc' },
   },
-  optionGroups: {
-    orderBy: { sortOrder: 'asc' },
-    include: {
-      group: { select: { id: true, name: true } },
-      values: {
-        orderBy: [{ sortOrder: 'asc' }, { value: { name: 'asc' } }],
-        include: {
-          value: {
-            select: {
-              id: true,
-              name: true,
-              kitchenLabel: true,
-              isActive: true,
-            },
-          },
-          effects: {
-            select: {
-              id: true,
-              action: true,
-              recipeIngredientId: true,
-              replacesIngredientId: true,
-              ingredientId: true,
-              quantity: true,
-            },
-          },
-        },
-      },
-    },
-  },
+  optionGroups: itemOptionGroupsInclude,
   promotions: { orderBy: { createdAt: 'asc' } },
   menuItems: {
     orderBy: { sortOrder: 'asc' },
@@ -163,7 +187,14 @@ const itemDetailInclude = {
   comboComponents: {
     include: {
       componentItem: {
-        select: { id: true, name: true, price: true, isActive: true },
+        select: {
+          id: true,
+          name: true,
+          price: true,
+          isActive: true,
+          manualCost: true,
+          optionGroups: itemOptionGroupsInclude,
+        },
       },
       variant: { select: { id: true, name: true, priceAdjust: true } },
     },
@@ -188,35 +219,7 @@ const itemDetailInclude = {
       },
     },
   },
-  optionGroups: {
-    orderBy: { sortOrder: 'asc' },
-    include: {
-      group: { select: { id: true, name: true, description: true } },
-      values: {
-        orderBy: [{ sortOrder: 'asc' }, { value: { name: 'asc' } }],
-        include: {
-          value: {
-            select: {
-              id: true,
-              name: true,
-              kitchenLabel: true,
-              isActive: true,
-            },
-          },
-          effects: {
-            select: {
-              id: true,
-              action: true,
-              recipeIngredientId: true,
-              replacesIngredientId: true,
-              ingredientId: true,
-              quantity: true,
-            },
-          },
-        },
-      },
-    },
-  },
+  optionGroups: itemOptionGroupsInclude,
   promotions: { orderBy: { createdAt: 'asc' } },
   menuItems: {
     orderBy: { sortOrder: 'asc' },
@@ -248,6 +251,7 @@ export class ItemsService {
     private readonly ingredientQuantities: IngredientQuantitiesService,
     private readonly catalogEntries: CatalogEntriesService,
     private readonly storage: StorageService,
+    private readonly ingredientOptionGroups: IngredientOptionGroupsService,
   ) {}
 
   async list(organizationId: string | null, filters: ItemFilters = {}) {
@@ -314,6 +318,7 @@ export class ItemsService {
         id: true,
         name: true,
         price: true,
+        manualCost: true,
         taxRate: true,
         isCombo: true,
         recipes: {
@@ -588,6 +593,10 @@ export class ItemsService {
           description: normalizeOptional(dto.description),
           sku,
           price: toMoney(dto.price),
+          manualCost:
+            dto.manualCost === undefined || dto.manualCost === null
+              ? null
+              : toMoney(dto.manualCost),
           taxRate:
             dto.taxRate === undefined || dto.taxRate === null
               ? null
@@ -745,6 +754,12 @@ export class ItemsService {
         : normalizeOptional(dto.description);
     const nextSku = dto.sku === undefined ? sku : normalizeSku(dto.sku);
     const price = dto.price === undefined ? undefined : toMoney(dto.price);
+    const manualCost =
+      dto.manualCost === undefined
+        ? undefined
+        : dto.manualCost === null
+          ? null
+          : toMoney(dto.manualCost);
     const taxRate =
       dto.taxRate === undefined
         ? undefined
@@ -772,6 +787,12 @@ export class ItemsService {
       data.defaultStationId = dto.defaultStationId;
     }
     if (price !== undefined && !price.equals(item.price)) data.price = price;
+    if (
+      manualCost !== undefined &&
+      !sameDecimal(manualCost, item.manualCost)
+    ) {
+      data.manualCost = manualCost;
+    }
     if (taxRate !== undefined && !sameDecimal(taxRate, item.taxRate)) {
       data.taxRate = taxRate;
     }
@@ -838,6 +859,12 @@ export class ItemsService {
       );
     }
 
+    // Los grupos que pertenecen a un insumo se derivan de la receta; se
+    // re-sincronizan para que no se pierdan al guardar el artículo.
+    await this.prisma.$transaction((tx) =>
+      this.ingredientOptionGroups.syncItem(tx, organizationId, item.id),
+    );
+
     return this.findOne(organizationId, item.id);
   }
 
@@ -899,6 +926,10 @@ export class ItemsService {
         if (isPrimary !== match.isPrimary) data.isPrimary = isPrimary;
         if (!priceAdjust.equals(match.priceAdjust)) {
           data.priceAdjust = priceAdjust;
+
+          // Si la variante respalda una presentación, el cambio es una
+          // excepción que el extra global ya no debe sobrescribir.
+          if (match.presentationId) data.priceOverridden = true;
         }
         // Sin factor en el DTO se conserva el actual (recetas publicadas).
         if (recipeFactor !== undefined && !recipeFactor.equals(match.recipeFactor)) {
@@ -1221,6 +1252,9 @@ export class ItemsService {
     if (name !== undefined && name !== variant.name) data.name = name;
     if (priceAdjust !== undefined && !priceAdjust.equals(variant.priceAdjust)) {
       data.priceAdjust = priceAdjust;
+
+      // La variante respalda una presentación: el cambio es una excepción.
+      if (variant.presentationId) data.priceOverridden = true;
     }
     if (recipeFactor !== undefined && !recipeFactor.equals(variant.recipeFactor)) {
       data.recipeFactor = recipeFactor;
@@ -1767,7 +1801,16 @@ export class ItemsService {
     const groups = await this.prisma.optionGroup.findMany({
       where: { id: { in: groupIds }, organizationId },
       include: {
-        values: { select: { id: true, name: true, isActive: true } },
+        values: {
+          select: {
+            id: true,
+            name: true,
+            isActive: true,
+            isNoOption: true,
+            presentationId: true,
+            presentation: { select: { extraPrice: true } },
+          },
+        },
       },
     });
 
@@ -1786,6 +1829,7 @@ export class ItemsService {
 
     const ingredientIds = new Set<string>();
     const slotIds = new Set<string>();
+    const presentationIds = new Set<string>();
 
     for (const group of input) {
       for (const value of group.values) {
@@ -1797,11 +1841,14 @@ export class ItemsService {
           if (effect.recipeIngredientId) {
             slotIds.add(effect.recipeIngredientId);
           }
+          if (effect.presentationId) {
+            presentationIds.add(effect.presentationId);
+          }
         }
       }
     }
 
-    const [ingredients, slotRows, itemEntry] = await Promise.all([
+    const [ingredients, slotRows, itemEntry, presentations] = await Promise.all([
       ingredientIds.size > 0
         ? this.prisma.ingredient.findMany({
             where: { id: { in: [...ingredientIds] }, organizationId },
@@ -1820,6 +1867,15 @@ export class ItemsService {
             select: { catalogEntryId: true },
           })
         : null,
+      presentationIds.size > 0
+        ? this.prisma.ingredientPresentation.findMany({
+            where: {
+              id: { in: [...presentationIds] },
+              OR: [{ organizationId }, { organizationId: null }],
+            },
+            select: { id: true, ingredientId: true },
+          })
+        : [],
     ]);
 
     const slots: Array<{ id: string }> = slotRows
@@ -1844,6 +1900,9 @@ export class ItemsService {
 
     const knownIngredients = new Set(ingredients.map((row) => row.id));
     const knownSlots = new Set(slots.map((row) => row.id));
+    const knownPresentations = new Map(
+      presentations.map((row) => [row.id, row.ingredientId]),
+    );
 
     return input.map((group, groupIndex) => {
       const catalog = byId.get(group.groupId);
@@ -1907,6 +1966,9 @@ export class ItemsService {
       }
 
       const catalogValues = new Set(catalog.values.map((value) => value.id));
+      const catalogValueById = new Map(
+        catalog.values.map((value) => [value.id, value]),
+      );
       const catalogValueNames = new Set(
         catalog.values.map((value) => value.name.toLowerCase()),
       );
@@ -1961,15 +2023,25 @@ export class ItemsService {
 
         seenValues.add(valueKey);
 
-        // Los grupos "Sin ..." no pueden cargar un precio extra: la opción
-        // solo quita un ingrediente.
-        const priceDelta = isNoPriceOptionGroup(catalog.name)
-          ? new Prisma.Decimal(0)
-          : toMoney(value.priceDelta ?? 0);
+        const libraryValue = value.valueId
+          ? catalogValueById.get(value.valueId)
+          : undefined;
+        const isNoOption = libraryValue?.isNoOption ?? false;
+
+        // Los grupos "Sin ..." y las opciones "Sin" no pueden cargar un precio
+        // extra: la opción solo quita un ingrediente.
+        const priceDelta =
+          isNoPriceOptionGroup(catalog.name) || isNoOption
+            ? new Prisma.Decimal(0)
+            : toMoney(value.priceDelta ?? 0);
 
         return {
           valueId: value.valueId ?? null,
           customName: customName ?? null,
+          presentationId: libraryValue?.presentationId ?? null,
+          defaultPrice:
+            libraryValue?.presentation?.extraPrice ??
+            new Prisma.Decimal(0),
           priceDelta,
           scaleFactor: new Prisma.Decimal(value.scaleFactor ?? 1),
           isDefault: value.isDefault ?? false,
@@ -1981,6 +2053,7 @@ export class ItemsService {
               effect,
               knownIngredients,
               knownSlots,
+              knownPresentations,
               Boolean(itemId),
             ),
           ),
@@ -2032,11 +2105,13 @@ export class ItemsService {
     effect: ItemOptionEffectInputDto,
     knownIngredients: Set<string>,
     knownSlots: Set<string>,
+    knownPresentations: Map<string, string>,
     hasItem: boolean,
   ) {
     const recipeIngredientId = effect.recipeIngredientId ?? null;
     const replacesIngredientId = effect.replacesIngredientId ?? null;
     const ingredientId = effect.ingredientId ?? null;
+    const presentationId = effect.presentationId ?? null;
 
     if (effect.action === OptionEffectAction.ADD && !ingredientId) {
       throw new BadRequestException(
@@ -2071,6 +2146,20 @@ export class ItemsService {
       throw new NotFoundException('Ingrediente a reemplazar no encontrado');
     }
 
+    if (presentationId) {
+      const presentationIngredientId = knownPresentations.get(presentationId);
+
+      if (!presentationIngredientId) {
+        throw new NotFoundException('Presentación no encontrada');
+      }
+
+      if (ingredientId && presentationIngredientId !== ingredientId) {
+        throw new BadRequestException(
+          'La presentación no pertenece al insumo del efecto',
+        );
+      }
+    }
+
     if (recipeIngredientId && !hasItem) {
       throw new BadRequestException(
         'Los efectos sobre la receta se configuran después de crear la receta',
@@ -2094,6 +2183,7 @@ export class ItemsService {
       recipeIngredientId,
       replacesIngredientId,
       ingredientId,
+      presentationId,
       quantity:
         effect.quantity === undefined
           ? null
@@ -2153,6 +2243,9 @@ export class ItemsService {
                   valueId: value.valueId,
                   customName: value.customName,
                   priceDelta: value.priceDelta,
+                  priceOverridden: value.presentationId
+                    ? !value.priceDelta.equals(value.defaultPrice)
+                    : false,
                   scaleFactor: value.scaleFactor,
                   isDefault: value.isDefault,
                   sortOrder: value.sortOrder,
@@ -2219,6 +2312,9 @@ export class ItemsService {
                 valueId: value.valueId,
                 customName: value.customName,
                 priceDelta: value.priceDelta,
+                priceOverridden: value.presentationId
+                  ? !value.priceDelta.equals(value.defaultPrice)
+                  : false,
                 scaleFactor: value.scaleFactor,
                 isDefault: value.isDefault,
                 sortOrder: value.sortOrder,
@@ -2230,9 +2326,16 @@ export class ItemsService {
           }
 
           const valueData: Prisma.ItemOptionValueUncheckedUpdateInput = {};
+          const priceOverridden = value.presentationId
+            ? !value.priceDelta.equals(value.defaultPrice)
+            : false;
 
-          if (!value.priceDelta.equals(match.priceDelta)) {
+          if (
+            !value.priceDelta.equals(match.priceDelta) ||
+            priceOverridden !== match.priceOverridden
+          ) {
             valueData.priceDelta = value.priceDelta;
+            valueData.priceOverridden = priceOverridden;
           }
           if (value.scaleFactor !== undefined && !value.scaleFactor.equals(match.scaleFactor)) {
             valueData.scaleFactor = value.scaleFactor;
@@ -2288,6 +2391,7 @@ export class ItemsService {
       recipeIngredientId?: string | null;
       replacesIngredientId?: string | null;
       ingredientId?: string | null;
+      presentationId?: string | null;
       quantity?: Prisma.Decimal | null;
     }>,
   ) {
@@ -2298,6 +2402,8 @@ export class ItemsService {
             `${effect.action}|${effect.recipeIngredientId ?? ''}|${
               effect.replacesIngredientId ?? ''
             }|${effect.ingredientId ?? ''}|${
+              effect.presentationId ?? ''
+            }|${
               effect.quantity ? new Prisma.Decimal(effect.quantity).toFixed(4) : ''
             }`,
         )
