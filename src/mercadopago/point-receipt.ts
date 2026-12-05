@@ -438,6 +438,8 @@ export interface PointReceiptItem {
   variant: string | null;
   quantity: number;
   subtotal: string;
+  /** Impuesto de la línea; se usa para mostrar el neto en modo agregado. */
+  taxAmount: string;
 }
 
 export interface PointReceiptPayment {
@@ -469,6 +471,8 @@ export interface PointReceiptInput {
     /** Neto sin IVA, ya con los descuentos aplicados (como la comanda). */
     subtotal: string;
     taxTotal: string;
+    /** `true`: las líneas ya incluyen impuesto; `false`: se suma. */
+    pricesIncludeTax: boolean;
     /** Suma de descuentos por promoción de las líneas. */
     discountTotal: string;
     deliveryFee: string;
@@ -874,27 +878,32 @@ interface GroupedReceiptItem {
  * imprime. El subtotal se suma en centavos para no arrastrar decimales.
  */
 function groupItems(
-  items: PointReceiptInput['order']['items'],
+  input: PointReceiptInput,
   showVariant: boolean,
 ): GroupedReceiptItem[] {
   const groups = new Map<string, GroupedReceiptItem>();
+  const pricesIncludeTax = input.order.pricesIncludeTax !== false;
 
-  for (const item of items) {
+  for (const item of input.order.items) {
     const name = sanitize(item.name);
     const variant =
       showVariant && item.variant ? sanitize(item.variant) : null;
     const key = `${name.toLowerCase()}::${(variant ?? '').toLowerCase()}`;
     const current = groups.get(key);
+    const lineSubtotal = pricesIncludeTax
+      ? Number(item.subtotal)
+      : Number(item.subtotal) - Number(item.taxAmount ?? 0);
+    const lineCents = cents(lineSubtotal.toFixed(2));
 
     if (current) {
       current.quantity += item.quantity;
-      current.subtotalCents += cents(item.subtotal);
+      current.subtotalCents += lineCents;
     } else {
       groups.set(key, {
         name,
         variant,
         quantity: item.quantity,
-        subtotalCents: cents(item.subtotal),
+        subtotalCents: lineCents,
       });
     }
   }
@@ -907,7 +916,7 @@ function renderItemsBlock(
   input: PointReceiptInput,
   builder: ReceiptTextBuilder,
 ): void {
-  const grouped = groupItems(input.order.items, block.showVariant);
+  const grouped = groupItems(input, block.showVariant);
   const visibleItems = grouped.slice(0, MAX_ITEM_LINES);
   let rendered = 0;
 
@@ -992,7 +1001,10 @@ function renderTotalsBlock(
 
     if (field === 'tax' && taxCents > 0) {
       builder.push(
-        pad('IVA', money((taxCents / 100).toFixed(2), input.currency)),
+        pad(
+          input.order.pricesIncludeTax === false ? 'Sales Tax' : 'IVA',
+          money((taxCents / 100).toFixed(2), input.currency),
+        ),
       );
     }
 

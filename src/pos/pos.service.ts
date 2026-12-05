@@ -21,7 +21,10 @@ import {
 export interface DisplayState {
   sessionKey: string;
   items: Array<{ name: string; quantity: number; price: number }>;
+  subtotal: number;
+  tax: number;
   total: number;
+  pricesIncludeTax: boolean;
   customerName: string | null;
   tipPercent: number | null;
   paymentMethod: PaymentMethod | null;
@@ -517,7 +520,10 @@ export class PosService {
     const state: DisplayState = {
       sessionKey: dto.sessionKey,
       items: dto.items,
+      subtotal: dto.subtotal ?? dto.total,
+      tax: dto.tax ?? 0,
       total: dto.total,
+      pricesIncludeTax: dto.pricesIncludeTax ?? true,
       customerName: dto.customerName?.trim() || null,
       tipPercent: sameSession ? current?.tipPercent ?? null : null,
       paymentMethod: sameSession ? current?.paymentMethod ?? null : null,

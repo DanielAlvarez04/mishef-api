@@ -26,6 +26,7 @@ const base: PointReceiptInput = {
     issuedAt: new Date('2026-11-24T19:45:00Z'),
     subtotal: '103.45',
     taxTotal: '16.55',
+    pricesIncludeTax: true,
     discountTotal: '0.00',
     deliveryFee: '0.00',
     total: '120.00',
@@ -35,6 +36,7 @@ const base: PointReceiptInput = {
         variant: 'Orden',
         quantity: 2,
         subtotal: '120.00',
+        taxAmount: '16.55',
       },
     ],
     payments: [
@@ -143,18 +145,21 @@ describe('buildPointReceipt', () => {
             variant: 'Latte',
             quantity: 1,
             subtotal: '50.00',
+            taxAmount: '0.00',
           },
           {
             name: 'Café',
             variant: 'Latte',
             quantity: 2,
             subtotal: '100.00',
+            taxAmount: '0.00',
           },
           {
             name: 'Café',
             variant: 'Americano',
             quantity: 1,
             subtotal: '40.00',
+            taxAmount: '0.00',
           },
         ],
         payments: [
@@ -432,6 +437,7 @@ describe('buildPointReceipt', () => {
             variant: null,
             quantity: 1,
             subtotal: '50.00',
+            taxAmount: '0.00',
           },
         ],
       },
@@ -448,6 +454,7 @@ describe('buildPointReceipt', () => {
       variant: null,
       quantity: 1,
       subtotal: '10.00',
+      taxAmount: '0.00',
     }));
     const content = buildPointReceipt({
       ...base,

@@ -13,7 +13,15 @@ export interface FoodCostIngredient {
 
 export interface FoodCostRecipe {
   variantId: string | null;
+  isActive: boolean;
   ingredients: FoodCostIngredient[];
+}
+
+export interface FoodCostVariant {
+  isPrimary: boolean;
+  isActive: boolean;
+  /** Costo manual de la presentación; `null` hereda el del artículo. */
+  manualCost?: unknown;
 }
 
 export interface FoodCostItemInput {
@@ -22,6 +30,8 @@ export interface FoodCostItemInput {
   price: unknown;
   /** Costo manual para artículos sin receta. */
   manualCost?: unknown;
+  /** Presentaciones activas; la principal manda para el costo manual. */
+  variants?: FoodCostVariant[];
   taxRate: unknown;
   isCombo: boolean;
   recipes: FoodCostRecipe[];
@@ -60,11 +70,15 @@ const round4 = (value: number) =>
 export function computeFoodCost(
   items: FoodCostItemInput[],
   target: number,
+  pricesIncludeTax = true,
 ): { items: FoodCostRow[]; summary: FoodCostSummary } {
   const rows = items.map((item) => {
+    const activeRecipes = item.recipes.filter(
+      (candidate) => candidate.isActive && candidate.ingredients.length > 0,
+    );
     const recipe =
-      item.recipes.find((candidate) => candidate.variantId === null) ??
-      item.recipes[0];
+      activeRecipes.find((candidate) => candidate.variantId === null) ??
+      activeRecipes[0];
 
     let cost = 0;
     const missing: string[] = [];
@@ -86,15 +100,21 @@ export function computeFoodCost(
 
     const price = Number(item.price);
     const taxRate = item.taxRate ? Number(item.taxRate) : 0;
-    const netPrice = taxRate > 0 ? price / (1 + taxRate) : price;
+    const netPrice =
+      pricesIncludeTax && taxRate > 0 ? price / (1 + taxRate) : price;
 
     const hasRecipe = Boolean(recipe);
-    const manualCost = item.manualCost ? Number(item.manualCost) : 0;
-    // La receta manda: el costo manual solo aplica cuando no hay receta.
-    const effectiveCost = hasRecipe ? cost : manualCost;
+    const activeVariants = item.variants?.filter((variant) => variant.isActive);
+    const primaryVariant =
+      activeVariants?.find((variant) => variant.isPrimary) ??
+      activeVariants?.[0];
+    const manualCost = primaryVariant?.manualCost ?? item.manualCost;
+    const usableManualCost = manualCost ? Number(manualCost) : 0;
+    // La receta activa manda: el costo manual solo aplica cuando no hay una.
+    const effectiveCost = hasRecipe ? cost : usableManualCost;
     const complete = hasRecipe
       ? missing.length === 0 && cost > 0
-      : manualCost > 0;
+      : usableManualCost > 0;
     const foodCostPct = netPrice > 0 ? effectiveCost / netPrice : 0;
 
     return {

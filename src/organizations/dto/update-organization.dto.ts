@@ -71,6 +71,11 @@ export class UpdateOrganizationDto {
   @Max(1)
   taxRate?: number;
 
+  /** `true`: los precios del catálogo incluyen impuesto. */
+  @IsOptional()
+  @IsBoolean()
+  pricesIncludeTax?: boolean;
+
   /** Moneda del negocio (código ISO 4217). */
   @IsOptional()
   @IsString()

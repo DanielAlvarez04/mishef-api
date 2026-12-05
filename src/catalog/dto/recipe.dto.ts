@@ -108,6 +108,12 @@ export class RecipeVariantInputDto {
   @IsPositive()
   recipeFactor?: number;
 
+  /** Costo manual de la presentación; se ignora si hay receta activa. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  manualCost?: number | null;
+
   @IsOptional()
   @IsInt()
   @Min(0)

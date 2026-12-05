@@ -90,6 +90,7 @@ export class OrganizationsService {
       slugChanges: organization.slugChanges ?? 0,
       storage: await this.storage.usage(organizationId),
       taxRate: organization.taxRate?.toString() ?? '0.16',
+      pricesIncludeTax: organization.pricesIncludeTax ?? true,
       currency: organization.currency ?? 'MXN',
       brandColor: organization.brandColor ?? null,
       theme: organization.theme ?? 'default',
@@ -970,6 +971,7 @@ export class OrganizationsService {
     const data: {
       name?: string;
       taxRate?: Prisma.Decimal;
+      pricesIncludeTax?: boolean;
       currency?: string;
       brandColor?: string | null;
       theme?: string;
@@ -1000,6 +1002,13 @@ export class OrganizationsService {
 
       const taxRate = new Prisma.Decimal(dto.taxRate);
       if (!sameDecimal(taxRate, current.taxRate)) data.taxRate = taxRate;
+    }
+
+    if (
+      dto.pricesIncludeTax !== undefined &&
+      dto.pricesIncludeTax !== current.pricesIncludeTax
+    ) {
+      data.pricesIncludeTax = dto.pricesIncludeTax;
     }
 
     if (dto.currency !== undefined && dto.currency !== current.currency) {
@@ -1116,6 +1125,7 @@ export class OrganizationsService {
       customDomainEnabled: organization.customDomainEnabled ?? false,
       slugChanges: organization.slugChanges ?? 0,
       taxRate: organization.taxRate?.toString() ?? '0.16',
+      pricesIncludeTax: organization.pricesIncludeTax ?? true,
       currency: organization.currency ?? 'MXN',
       brandColor: organization.brandColor ?? null,
       theme: organization.theme ?? 'default',

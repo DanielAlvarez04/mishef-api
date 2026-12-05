@@ -64,6 +64,8 @@ export class PublicMenuController {
         brandColor: organization.brandColor,
         logoUrl: organization.logoUrl,
         address: organization.address,
+        currency: organization.currency,
+        pricesIncludeTax: organization.pricesIncludeTax,
       },
       menus: menus
         .map((menu) => {
@@ -126,6 +128,8 @@ export class PublicMenuController {
             brandColor: true,
             logoUrl: true,
             address: true,
+            currency: true,
+            pricesIncludeTax: true,
           },
         })
       : cleanHost
@@ -142,6 +146,8 @@ export class PublicMenuController {
               brandColor: true,
               logoUrl: true,
               address: true,
+              currency: true,
+              pricesIncludeTax: true,
             },
           })
         : null;

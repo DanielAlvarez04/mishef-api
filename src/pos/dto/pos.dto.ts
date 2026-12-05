@@ -1,6 +1,7 @@
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsIn,
   IsInt,
   IsNumber,
@@ -88,6 +89,21 @@ export class UpdatePosDisplayStateDto {
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   total!: number;
+
+  /** Neto antes de impuesto; si se omite se usa `total`. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  subtotal?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  tax?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  pricesIncludeTax?: boolean;
 
   @IsOptional()
   @IsString()

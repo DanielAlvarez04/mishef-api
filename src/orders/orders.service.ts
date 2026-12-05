@@ -336,6 +336,16 @@ export class OrdersService {
       );
     }
 
+    // Snapshot del modo de impuesto: cambiar la configuración del negocio no
+    // altera las cuentas que ya están abiertas.
+    const taxSettings = organizationId
+      ? await this.prisma.organization.findUnique({
+          where: { id: organizationId },
+          select: { pricesIncludeTax: true },
+        })
+      : null;
+    const pricesIncludeTax = taxSettings?.pricesIncludeTax ?? true;
+
     // Reconciliación offline: dos dispositivos pueden haber abierto una cuenta
     // para la misma mesa sin red. Al sincronizar, la ronda se une a la cuenta
     // que ya está abierta en el servidor en lugar de abrir una segunda.
@@ -568,6 +578,7 @@ export class OrdersService {
           servedByName,
           total: deliveryFee,
           subtotal: deliveryFee,
+          pricesIncludeTax,
           idempotencyKey,
           ...(guestInputs.length > 0
             ? {
@@ -767,6 +778,7 @@ export class OrdersService {
       select: {
         id: true,
         total: true,
+        pricesIncludeTax: true,
         rounds: {
           where: { status: { not: OrderRoundStatus.CANCELLED } },
           orderBy: { createdAt: 'asc' },
@@ -785,6 +797,7 @@ export class OrdersService {
                 variantName: true,
                 quantity: true,
                 subtotal: true,
+                taxAmount: true,
                 notes: true,
                 guestId: true,
                 guestName: true,
@@ -1459,6 +1472,7 @@ export class OrdersService {
         total: true,
         subtotal: true,
         taxTotal: true,
+        pricesIncludeTax: true,
         deliveryFee: true,
         guests: {
           orderBy: { sortOrder: 'asc' },
@@ -1483,6 +1497,7 @@ export class OrdersService {
                 variantName: true,
                 quantity: true,
                 subtotal: true,
+                taxAmount: true,
                 guestId: true,
                 guestName: true,
                 notes: true,
@@ -1549,6 +1564,7 @@ export class OrdersService {
       total: order.total.toFixed(2),
       subtotal: order.subtotal.toFixed(2),
       taxTotal: order.taxTotal.toFixed(2),
+      pricesIncludeTax: order.pricesIncludeTax,
       deliveryFee: order.deliveryFee.toFixed(2),
       paidTotal: paid.toFixed(2),
       balance: order.total.minus(paid).toFixed(2),
@@ -1703,6 +1719,7 @@ export class OrdersService {
         organizationId,
         dto.items,
         organization.taxRate,
+        order.pricesIncludeTax,
         fallbackMinutesPromise,
       ),
       needsGuests
@@ -3352,6 +3369,7 @@ export class OrdersService {
         KitchenItemStatus.VOID,
       ],
       [KitchenItemStatus.READY]: [
+        KitchenItemStatus.PREPARING,
         KitchenItemStatus.PICKED_UP,
         KitchenItemStatus.DELIVERED,
         KitchenItemStatus.VOID,
@@ -3419,6 +3437,16 @@ export class OrdersService {
           item.kitchenReadyAt === null
             ? { kitchenReadyAt: now }
             : {}),
+          // Desmarcar «listo» devuelve el artículo a preparación: el tiempo de
+          // listo y las retenciones de la política «juntos» dejan de aplicar.
+          ...(status === KitchenItemStatus.PREPARING &&
+          item.kitchenReadyAt !== null
+            ? {
+                kitchenReadyAt: null,
+                kitchenHeldAt: null,
+                kitchenReleasedAt: null,
+              }
+            : {}),
           ...(status === KitchenItemStatus.PICKED_UP
             ? { kitchenPickedUpAt: now }
             : {}),
@@ -3450,6 +3478,15 @@ export class OrdersService {
           item.orderRoundId,
           { orderItemIds: [orderItemId] },
         );
+
+        // Si el artículo estaba listo y se desmarcó, los demás listos de una
+        // ronda «juntos» vuelven a quedar retenidos hasta completar la ronda.
+        if (
+          item.kitchenStatus === KitchenItemStatus.READY &&
+          policy === KitchenDeliveryPolicy.TOGETHER
+        ) {
+          await this.applyTogetherHold(tx, item.orderRoundId);
+        }
       }
 
       const ticketItem = await tx.kitchenTicketItem.findFirst({
@@ -3648,6 +3685,17 @@ export class OrdersService {
       });
       return;
     }
+
+    // Si la ronda volvió a tener un artículo en preparación, los que ya
+    // estaban listos dejar de estar liberados y vuelven a esperar.
+    await tx.orderItem.updateMany({
+      where: {
+        orderRoundId: roundId,
+        kitchenStatus: KitchenItemStatus.READY,
+        kitchenReleasedAt: { not: null },
+      },
+      data: { kitchenReleasedAt: null },
+    });
 
     await tx.orderItem.updateMany({
       where: {
@@ -5391,6 +5439,7 @@ export class OrdersService {
         branchId: true,
         userId: true,
         total: true,
+        pricesIncludeTax: true,
         organization: { select: { taxRate: true } },
         branch: { select: { kitchenMode: true } },
       },
@@ -5404,15 +5453,17 @@ export class OrdersService {
   }
 
   /**
-   * Valida líneas contra el catálogo y calcula precios e IVA.
+   * Valida líneas contra el catálogo y calcula precios e impuesto.
    *
-   * El precio del catálogo es final (IVA incluido), así que el importe de la
-   * línea es el bruto y el IVA se extrae de él.
+   * Si `pricesIncludeTax` es true, el precio capturado es final y el impuesto
+   * se extrae; si es false, el precio es neto y el impuesto se suma.
+   * `OrderItem.subtotal` conserva siempre el bruto con impuesto.
    */
   private async buildItems(
     organizationId: string | null,
     items: RoundItemDto[],
     defaultTaxRate: Prisma.Decimal,
+    pricesIncludeTax: boolean,
     fallbackMinutesPromise: Promise<number>,
   ) {
     const itemIds = [...new Set(items.map((line) => line.itemId))];
@@ -5646,11 +5697,24 @@ export class OrdersService {
           )
         : null;
       const discountAmount = promotion?.discount ?? new Prisma.Decimal(0);
-      const subtotal = gross.minus(discountAmount).toDecimalPlaces(2);
+      // `net` es el importe después del descuento y antes de impuesto.
+      const net = gross.minus(discountAmount).toDecimalPlaces(2);
       const taxRate = item.taxRate ?? defaultTaxRate;
-      const taxAmount = taxRate.gt(0)
-        ? subtotal.minus(subtotal.dividedBy(taxRate.plus(1))).toDecimalPlaces(2)
-        : new Prisma.Decimal(0);
+      let taxAmount = new Prisma.Decimal(0);
+      let subtotal = net;
+
+      if (taxRate.gt(0)) {
+        if (pricesIncludeTax) {
+          // El precio capturado ya trae impuesto: se separa del bruto.
+          taxAmount = net
+            .minus(net.dividedBy(taxRate.plus(1)))
+            .toDecimalPlaces(2);
+        } else {
+          // El precio capturado es neto: el impuesto se suma al cobrar.
+          taxAmount = net.times(taxRate).toDecimalPlaces(2);
+          subtotal = net.plus(taxAmount).toDecimalPlaces(2);
+        }
+      }
 
       return {
         itemId: item.id,

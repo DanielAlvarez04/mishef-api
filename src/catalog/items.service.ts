@@ -312,6 +312,10 @@ export class ItemsService {
       return { target, items: [], summary: null };
     }
 
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { pricesIncludeTax: true },
+    });
     const items = await this.prisma.item.findMany({
       where: { organizationId, isActive: true, isArchived: false },
       select: {
@@ -321,9 +325,19 @@ export class ItemsService {
         manualCost: true,
         taxRate: true,
         isCombo: true,
+        variants: {
+          where: { isActive: true },
+          orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }],
+          select: {
+            isPrimary: true,
+            isActive: true,
+            manualCost: true,
+          },
+        },
         recipes: {
           select: {
             variantId: true,
+            isActive: true,
             ingredients: {
               select: {
                 quantity: true,
@@ -337,7 +351,11 @@ export class ItemsService {
       orderBy: { name: 'asc' },
     });
 
-    const computed = computeFoodCost(items, target);
+    const computed = computeFoodCost(
+      items,
+      target,
+      organization?.pricesIncludeTax ?? true,
+    );
 
     return {
       target,
@@ -611,6 +629,11 @@ export class ItemsService {
               isPrimary: index === primary,
               priceAdjust: toMoney(variant.priceAdjust ?? 0),
               recipeFactor: new Prisma.Decimal(variant.recipeFactor ?? 1),
+              manualCost:
+                variant.manualCost === undefined ||
+                variant.manualCost === null
+                  ? null
+                  : toMoney(variant.manualCost),
               sortOrder: variant.sortOrder ?? index,
               isActive: variant.isActive ?? true,
             })),
@@ -915,6 +938,12 @@ export class ItemsService {
           variant.recipeFactor === undefined
             ? undefined
             : new Prisma.Decimal(variant.recipeFactor);
+        const manualCost =
+          variant.manualCost === undefined
+            ? undefined
+            : variant.manualCost === null
+              ? null
+              : toMoney(variant.manualCost);
         const sortOrder = variant.sortOrder ?? index;
         const isActive = variant.isActive ?? true;
         const isPrimary = index === primaryIndex;
@@ -935,6 +964,9 @@ export class ItemsService {
         if (recipeFactor !== undefined && !recipeFactor.equals(match.recipeFactor)) {
           data.recipeFactor = recipeFactor;
         }
+        if (manualCost !== undefined && !sameDecimal(manualCost, match.manualCost)) {
+          data.manualCost = manualCost;
+        }
         if (sortOrder !== match.sortOrder) data.sortOrder = sortOrder;
         if (isActive !== match.isActive) data.isActive = isActive;
 
@@ -953,6 +985,11 @@ export class ItemsService {
             isPrimary: index === primaryIndex,
             priceAdjust: toMoney(variant.priceAdjust ?? 0),
             recipeFactor: new Prisma.Decimal(variant.recipeFactor ?? 1),
+            manualCost:
+              variant.manualCost === undefined ||
+              variant.manualCost === null
+                ? null
+                : toMoney(variant.manualCost),
             sortOrder: variant.sortOrder ?? index,
             isActive: variant.isActive ?? true,
           },
@@ -1246,6 +1283,12 @@ export class ItemsService {
       dto.recipeFactor === undefined
         ? undefined
         : new Prisma.Decimal(dto.recipeFactor);
+    const manualCost =
+      dto.manualCost === undefined
+        ? undefined
+        : dto.manualCost === null
+          ? null
+          : toMoney(dto.manualCost);
 
     const data: Prisma.ItemVariantUncheckedUpdateInput = {};
 
@@ -1258,6 +1301,9 @@ export class ItemsService {
     }
     if (recipeFactor !== undefined && !recipeFactor.equals(variant.recipeFactor)) {
       data.recipeFactor = recipeFactor;
+    }
+    if (manualCost !== undefined && !sameDecimal(manualCost, variant.manualCost)) {
+      data.manualCost = manualCost;
     }
     if (dto.sortOrder !== undefined && dto.sortOrder !== variant.sortOrder) {
       data.sortOrder = dto.sortOrder;

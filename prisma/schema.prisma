@@ -317,6 +317,9 @@ model Organization {
   tableReservations   TableReservation[]
   orderGroups         OrderGroup[]
   taxRate             Decimal            @default(0.16) @db.Decimal(5, 4) // IVA por defecto del negocio (0.16 = 16 %)
+  /// `true`: los precios del catálogo incluyen impuesto (México).
+  /// `false`: el impuesto se suma al cobrar (EE. UU. y otros).
+  pricesIncludeTax    Boolean            @default(true)
   /// Código ISO 4217 de la moneda del negocio (ver `src/common/currency.ts`).
   currency            String             @default("MXN")
   /// Color primario de la marca en formato `#rrggbb`. `null` = tema por defecto.
@@ -867,6 +870,8 @@ model ItemVariant {
   priceOverridden Boolean  @default(false)
   /// Multiplicador del consumo de la receta base. Regular = 1.
   recipeFactor    Decimal  @default(1) @db.Decimal(6, 3)
+  /// Costo manual de esta presentación cuando no hay receta activa.
+  manualCost      Decimal? @db.Decimal(12, 2)
   /// Imagen propia de la presentación. Si falta, se usa la del artículo.
   imageKey        String?
   imageUrl        String?
@@ -1546,6 +1551,9 @@ model Order {
   subtotal        Decimal      @default(0.0000) @db.Decimal(12, 2)
   taxTotal        Decimal      @default(0.0000) @db.Decimal(12, 2)
   total           Decimal      @default(0.0000) @db.Decimal(12, 2)
+  /// Snapshot del modo de impuesto al abrir la cuenta: los pedidos ya
+  /// registrados no cambian si el negocio ajusta la configuración.
+  pricesIncludeTax Boolean     @default(true)
   idempotencyKey  String?      @unique
   createdAt       DateTime     @default(now())
   updatedAt       DateTime     @updatedAt

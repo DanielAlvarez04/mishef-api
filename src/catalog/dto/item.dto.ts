@@ -45,6 +45,12 @@ export class CreateVariantDto {
   @IsPositive()
   recipeFactor?: number;
 
+  /** Costo manual de la presentación; se ignora si hay receta activa. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  manualCost?: number | null;
+
   @IsOptional()
   @IsInt()
   @Min(0)
@@ -81,6 +87,12 @@ export class UpdateVariantDto {
   @IsNumber({ maxDecimalPlaces: 3 })
   @IsPositive()
   recipeFactor?: number;
+
+  /** Costo manual de la presentación; se ignora si hay receta activa. */
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  manualCost?: number | null;
 
   @IsOptional()
   @IsInt()

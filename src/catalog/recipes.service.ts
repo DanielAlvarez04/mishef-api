@@ -1139,6 +1139,11 @@ export class RecipesService {
                 name: variant.name.trim(),
                 priceAdjust: toMoney(variant.priceAdjust ?? 0),
                 recipeFactor: new Prisma.Decimal(variant.recipeFactor ?? 1),
+                manualCost:
+                  variant.manualCost === undefined ||
+                  variant.manualCost === null
+                    ? null
+                    : toMoney(variant.manualCost),
                 sortOrder: variant.sortOrder ?? index,
                 isActive: variant.isActive ?? true,
                 isPrimary: variant.isPrimary ?? false,
@@ -1173,6 +1178,14 @@ export class RecipesService {
           name: variant.name.trim(),
           priceAdjust: toMoney(variant.priceAdjust ?? 0),
           recipeFactor: new Prisma.Decimal(variant.recipeFactor ?? 1),
+          ...(variant.manualCost !== undefined
+            ? {
+                manualCost:
+                  variant.manualCost === null
+                    ? null
+                    : toMoney(variant.manualCost),
+              }
+            : {}),
           sortOrder: variant.sortOrder ?? index,
           isActive: variant.isActive ?? true,
           ...(variant.isPrimary !== undefined

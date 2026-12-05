@@ -773,6 +773,10 @@ export class DashboardService {
     to: Date,
     periodDays: number,
   ) {
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { pricesIncludeTax: true },
+    });
     const [payments, orders, items] = await Promise.all([
       this.prisma.payment.aggregate({
         where: {
@@ -795,11 +799,22 @@ export class DashboardService {
           id: true,
           name: true,
           price: true,
+          manualCost: true,
           taxRate: true,
           isCombo: true,
+          variants: {
+            where: { isActive: true },
+            orderBy: [{ isPrimary: 'desc' }, { sortOrder: 'asc' }],
+            select: {
+              isPrimary: true,
+              isActive: true,
+              manualCost: true,
+            },
+          },
           recipes: {
             select: {
               variantId: true,
+              isActive: true,
               ingredients: {
                 select: {
                   quantity: true,
@@ -814,7 +829,11 @@ export class DashboardService {
     ]);
 
     const revenue = Number(payments._sum.amount ?? 0);
-    const { summary } = computeFoodCost(items, 0.35);
+    const { summary } = computeFoodCost(
+      items,
+      0.35,
+      organization?.pricesIncludeTax ?? true,
+    );
 
     return {
       organizationId,
