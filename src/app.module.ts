@@ -39,6 +39,7 @@ import { FiscalModule } from './fiscal/fiscal.module';
 import { MediaModule } from './media/media.module';
 import { ReceiptsModule } from './receipts/receipts.module';
 import { ImageServiceModule } from './image-service/image-service.module';
+import { OnboardingModule } from './onboarding/onboarding.module';
 
 @Module({
   imports: [
@@ -74,6 +75,7 @@ import { ImageServiceModule } from './image-service/image-service.module';
     StorageModule,
     BillingModule,
     FeaturesModule,
+    OnboardingModule,
     MediaModule,
     ReceiptsModule,
     ImageServiceModule,
