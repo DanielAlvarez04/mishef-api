@@ -28,6 +28,7 @@ import {
   PresignFinanceReceiptDto,
 } from './dto/finance.dto';
 import { AiSecretCipher } from './ai-secret-cipher';
+import { suggestFinanceCategory } from './finance-mapping';
 import { FinanceService } from './finance.service';
 
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -315,6 +316,26 @@ export class FinanceReceiptService {
         parsed.confidence ??
         (parsed.total !== undefined ? 0.6 : 0.3);
 
+      const [supplier, categories] = await Promise.all([
+        this.suggestSupplier(organizationId, parsed),
+        this.prisma.financeCategory.findMany({
+          where: { organizationId, isActive: true },
+          select: { id: true, name: true, group: true },
+        }),
+      ]);
+
+      const mapping = {
+        supplierId: supplier?.id ?? null,
+        supplierName: supplier?.name ?? null,
+        ...suggestFinanceCategory(
+          [
+            parsed.merchantName ?? '',
+            ...parsed.lines.map((line) => line.description),
+          ].join(' '),
+          categories,
+        ),
+      };
+
       const updated = await this.prisma.aiDocument.update({
         where: { id },
         data: {
@@ -372,6 +393,7 @@ export class FinanceReceiptService {
         ...updated,
         documentUrl: await presignGetUrl(updated.r2Key).catch(() => null),
         extraction: parsed,
+        mapping,
       };
     } catch (error) {
       const message =
@@ -391,6 +413,37 @@ export class FinanceReceiptService {
         'No se pudo leer el ticket. Revisa la imagen o captúralo manualmente.',
       );
     }
+  }
+
+  private async suggestSupplier(
+    organizationId: string,
+    parsed: { merchantName?: string; rfc?: string },
+  ) {
+    const conditions: Prisma.SupplierWhereInput[] = [];
+
+    if (parsed.merchantName) {
+      conditions.push(
+        { name: { equals: parsed.merchantName, mode: 'insensitive' } },
+        { aliases: { has: parsed.merchantName } },
+      );
+    }
+
+    if (parsed.rfc) {
+      conditions.push({
+        rfc: { equals: parsed.rfc, mode: 'insensitive' },
+      });
+    }
+
+    if (conditions.length === 0) return null;
+
+    return this.prisma.supplier.findFirst({
+      where: {
+        organizationId,
+        isActive: true,
+        OR: conditions,
+      },
+      select: { id: true, name: true },
+    });
   }
 
   private async resolveAiTarget(
