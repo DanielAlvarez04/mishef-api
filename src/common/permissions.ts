@@ -37,7 +37,6 @@ export const PERMISSIONS = {
   'finance:manage': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
   'finance:approve': ['ADMIN', 'SUPERVISOR'],
   'finance:receipts': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
-  'finance:config': ['ADMIN'],
   /**
    * Estado de resultados y reportes fiscales (P&L, IVA y gasto por
    * proveedor). Caja no lo necesita: el cajero ve movimientos y caja, pero no

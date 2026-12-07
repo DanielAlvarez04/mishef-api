@@ -17,8 +17,6 @@ import {
 } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
-import { readIntelSettings } from '../intel/intel.config';
-import { AiSecretCipher } from './ai-secret-cipher';
 import { computeFinanceEntryAmounts } from './finance-calculations';
 import {
   CreateFinanceAccountDto,
@@ -27,7 +25,6 @@ import {
   CreateFinanceTransferDto,
   ListFinanceEntriesQueryDto,
   UpdateFinanceAccountDto,
-  UpdateFinanceAiConfigDto,
   UpdateFinanceCategoryDto,
   UpdateFinanceEntryDto,
 } from './dto/finance.dto';
@@ -101,129 +98,7 @@ function asNumber(value: Prisma.Decimal | number | null | undefined): number {
 
 @Injectable()
 export class FinanceService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly cipher: AiSecretCipher,
-  ) {}
-
-  // ---------------------------------------------------------------------------
-  // Configuración de IA por organización
-  // ---------------------------------------------------------------------------
-
-  async getAiConfig(organizationId: string) {
-    const config = await this.prisma.aiProviderConfig.findUnique({
-      where: { organizationId },
-    });
-
-    if (!config) {
-      // Sin configuración propia se muestra la de plataforma para que la UI
-      // no llegue vacía y el usuario sepa qué modelos están activos.
-      const env = readIntelSettings();
-      const target = env.targets[0];
-
-      if (!target) return null;
-
-      return {
-        provider: target.provider,
-        baseUrl: target.baseUrl,
-        model: target.model,
-        visionModel:
-          process.env.INTEL_VISION_MODEL?.trim() || target.model,
-        pdfModel: process.env.INTEL_PDF_MODEL?.trim() || null,
-        monthlyTokenLimit: env.monthlyTokenLimit,
-        isEnabled: true,
-        hasKey: false,
-      };
-    }
-
-    return {
-      provider: config.provider,
-      baseUrl: config.baseUrl,
-      model: config.model,
-      visionModel: config.visionModel,
-      pdfModel: config.pdfModel,
-      monthlyTokenLimit: config.monthlyTokenLimit,
-      isEnabled: config.isEnabled,
-      hasKey: Boolean(config.apiKeyEncrypted),
-    };
-  }
-
-  async updateAiConfig(
-    scope: Scope,
-    userId: string,
-    dto: UpdateFinanceAiConfigDto,
-  ) {
-    const existing = await this.prisma.aiProviderConfig.findUnique({
-      where: { organizationId: scope.organizationId },
-    });
-
-    if (!existing && (!dto.baseUrl || !dto.model)) {
-      throw new BadRequestException(
-        'Para configurar la IA indica la URL base y el modelo',
-      );
-    }
-
-    const apiKeyEncrypted = dto.clearApiKey
-      ? null
-      : dto.apiKey?.trim()
-        ? this.cipher.encrypt(dto.apiKey.trim())
-        : (existing?.apiKeyEncrypted ?? null);
-
-    const monthlyTokenLimit =
-      dto.monthlyTokenLimit === undefined
-        ? existing?.monthlyTokenLimit ?? null
-        : dto.monthlyTokenLimit === 0
-          ? null
-          : dto.monthlyTokenLimit;
-
-    if (!existing) {
-      await this.prisma.aiProviderConfig.create({
-        data: {
-          organizationId: scope.organizationId,
-          provider: dto.provider?.trim() || 'openai-compatible',
-          baseUrl: dto.baseUrl!.trim(),
-          model: dto.model!.trim(),
-          visionModel: dto.visionModel?.trim() || null,
-          pdfModel: dto.pdfModel?.trim() || null,
-          monthlyTokenLimit,
-          isEnabled: dto.isEnabled ?? true,
-          apiKeyEncrypted,
-        },
-      });
-    } else {
-      await this.prisma.aiProviderConfig.update({
-        where: { organizationId: scope.organizationId },
-        data: {
-          ...(dto.provider !== undefined
-            ? { provider: dto.provider.trim() || 'openai-compatible' }
-            : {}),
-          ...(dto.baseUrl !== undefined ? { baseUrl: dto.baseUrl.trim() } : {}),
-          ...(dto.model !== undefined ? { model: dto.model.trim() } : {}),
-          ...(dto.visionModel !== undefined
-            ? { visionModel: dto.visionModel?.trim() || null }
-            : {}),
-          ...(dto.pdfModel !== undefined
-            ? { pdfModel: dto.pdfModel?.trim() || null }
-            : {}),
-          ...(monthlyTokenLimit !== undefined ? { monthlyTokenLimit } : {}),
-          ...(dto.isEnabled !== undefined ? { isEnabled: dto.isEnabled } : {}),
-          ...(dto.apiKey !== undefined || dto.clearApiKey
-            ? { apiKeyEncrypted }
-            : {}),
-        },
-      });
-    }
-
-    await this.audit(
-      scope.organizationId,
-      userId,
-      'FINANCE_AI_CONFIG_UPDATED',
-      scope.organizationId,
-      { hasKey: Boolean(apiKeyEncrypted), provider: dto.provider ?? null },
-    );
-
-    return this.getAiConfig(scope.organizationId);
-  }
+  constructor(private readonly prisma: PrismaService) {}
 
   // ---------------------------------------------------------------------------
   // Catálogos base

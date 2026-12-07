@@ -27,7 +27,6 @@ import {
   CreateFinanceReceiptDto,
   PresignFinanceReceiptDto,
 } from './dto/finance.dto';
-import { AiSecretCipher } from './ai-secret-cipher';
 import { suggestFinanceCategory } from './finance-mapping';
 import { FinanceService } from './finance.service';
 
@@ -103,7 +102,6 @@ export class FinanceReceiptService {
     private readonly storage: StorageService,
     private readonly client: OpenAiCompatibleClient,
     private readonly finance: FinanceService,
-    private readonly cipher: AiSecretCipher,
   ) {}
 
   async presignForOrganization(
@@ -229,7 +227,7 @@ export class FinanceReceiptService {
     }
 
     const isPdf = document.mimeType === PDF_TYPE;
-    const resolved = await this.resolveAiTarget(organizationId, isPdf);
+    const resolved = await this.resolveAiTarget(isPdf);
 
     if (!resolved) {
       throw new ServiceUnavailableException(
@@ -447,32 +445,10 @@ export class FinanceReceiptService {
   }
 
   private async resolveAiTarget(
-    organizationId: string,
     isPdf: boolean,
   ): Promise<{ baseUrl: string; apiKey: string; model: string } | null> {
     const env = readIntelSettings();
     const envTarget = env.targets[0];
-    const config = await this.prisma.aiProviderConfig.findUnique({
-      where: { organizationId },
-    });
-
-    if (config?.isEnabled && config.baseUrl && config.model) {
-      const apiKey =
-        (config.apiKeyEncrypted
-          ? this.cipher.decrypt(config.apiKeyEncrypted)
-          : null) ?? envTarget?.apiKey;
-
-      if (apiKey) {
-        const model = isPdf
-          ? config.pdfModel ||
-            process.env.INTEL_PDF_MODEL?.trim() ||
-            config.visionModel ||
-            config.model
-          : config.visionModel || config.model;
-
-        return { baseUrl: config.baseUrl, apiKey, model };
-      }
-    }
 
     if (!envTarget) return null;
 
@@ -488,12 +464,9 @@ export class FinanceReceiptService {
   }
 
   private async assertQuota(organizationId: string) {
-    const config = await this.prisma.aiProviderConfig.findUnique({
-      where: { organizationId },
-      select: { monthlyTokenLimit: true },
-    });
+    const limit = readIntelSettings().monthlyTokenLimit;
 
-    if (!config?.monthlyTokenLimit) return;
+    if (!limit) return;
 
     const start = new Date();
     start.setDate(1);
@@ -507,7 +480,7 @@ export class FinanceReceiptService {
     const used =
       (usage._sum.tokensIn ?? 0) + (usage._sum.tokensOut ?? 0);
 
-    if (used >= config.monthlyTokenLimit) {
+    if (used >= limit) {
       throw new ServiceUnavailableException(
         'La cuota mensual de IA de la organización está agotada',
       );

@@ -384,53 +384,6 @@ export class ListFinanceEntriesQueryDto {
   limit?: number;
 }
 
-export class UpdateFinanceAiConfigDto {
-  @IsOptional()
-  @IsString()
-  @MaxLength(60)
-  provider?: string;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(300)
-  baseUrl?: string;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(120)
-  model?: string;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(120)
-  visionModel?: string | null;
-
-  @IsOptional()
-  @IsString()
-  @MaxLength(120)
-  pdfModel?: string | null;
-
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  @Max(100_000_000)
-  monthlyTokenLimit?: number | null;
-
-  @IsOptional()
-  @IsBoolean()
-  isEnabled?: boolean;
-
-  /** Clave BYOK. Se cifra antes de guardar; nunca se devuelve. */
-  @IsOptional()
-  @IsString()
-  @MaxLength(500)
-  apiKey?: string;
-
-  @IsOptional()
-  @IsBoolean()
-  clearApiKey?: boolean;
-}
-
 export class CreateFinanceTransferDto {
   @IsString()
   fromAccountId!: string;

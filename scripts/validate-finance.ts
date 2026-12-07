@@ -14,7 +14,6 @@ import 'dotenv/config';
 import 'reflect-metadata';
 import { PrismaClient, Role } from '@prisma/client';
 
-import { AiSecretCipher } from '../src/finance/ai-secret-cipher';
 import { FinanceService } from '../src/finance/finance.service';
 import { rolesHavePermission } from '../src/common/permissions';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -52,7 +51,7 @@ async function main() {
   }
 
   const prisma = new PrismaService();
-  const finance = new FinanceService(prisma, new AiSecretCipher());
+  const finance = new FinanceService(prisma);
 
   try {
     const slug = process.env.FINANCE_VALIDATE_ORG?.trim() || 'naranja-pimienta';

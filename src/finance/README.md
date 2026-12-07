@@ -56,7 +56,6 @@ contador; no sustituye la declaración.
 | `finance:approve` | ADMIN, SUPERVISOR |
 | `finance:receipts` | ADMIN, SUPERVISOR, CASHIER |
 | `finance:reports` | ADMIN, SUPERVISOR, INVENTORY_MANAGER |
-| `finance:config` | ADMIN |
 
 `finance:reports` cubre P&L, IVA y gasto por proveedor. El cajero conserva
 movimientos, gastos, ingresos y caja, pero no ve utilidad ni reportes fiscales.
@@ -70,14 +69,11 @@ Finanzas. Anular el gasto elimina el movimiento de caja enlazado.
 
 ## IA de tickets
 
-- Imagen (JPG/PNG/WebP/HEIC): `INTEL_VISION_MODEL` (DeepSeek V4.1 Flash en
-  OpenCode Go; NVIDIA en el entorno actual).
-- PDF: `INTEL_PDF_MODEL` (Claude Haiku 5.5 en OpenCode Go).
+- La IA la configura **Mishef a nivel plataforma**; el negocio no ve proveedor,
+  URL ni clave. Se controla con variables de entorno de la API.
+- Imagen (JPG/PNG/WebP/HEIC): `INTEL_VISION_MODEL`.
+- PDF: `INTEL_PDF_MODEL` (si está vacío se usa el modelo de visión).
 - La extracción es síncrona para la v1 y siempre pasa por revisión humana.
-- `AiProviderConfig` por organización define `baseUrl`, `model`, `visionModel` y
-  `monthlyTokenLimit`. Si tiene `apiKeyEncrypted`, se descifra con
-  `AI_TOKEN_ENCRYPTION_KEY` (o `MP_TOKEN_ENCRYPTION_KEY` como respaldo); si no,
-  se usa la clave de plataforma.
 - `AiUsage` registra tokens por organización, día, feature y modelo.
 - Duplicados: mismo folio + fecha + total en un gasto no anulado se rechazan al
   aprobar.
