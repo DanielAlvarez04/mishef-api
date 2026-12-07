@@ -180,6 +180,8 @@ async function main() {
             total: data.total,
             subtotal: data.subtotal,
             tax: data.tax,
+            ivaPrinted: data.ivaPrinted,
+            iepsPrinted: data.iepsPrinted,
             discounts: data.discounts,
             paymentMethod: data.paymentMethod,
             confidence: data.confidence,

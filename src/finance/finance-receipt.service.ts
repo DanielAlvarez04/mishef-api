@@ -82,6 +82,8 @@ const receiptSchema = z.object({
   subtotal: optionalNumber,
   discounts: optionalNumber,
   tax: optionalNumber,
+  ivaPrinted: optionalNumber,
+  iepsPrinted: optionalNumber,
   total: optionalNumber,
   paymentMethod: optionalText,
   confidence: optionalConfidence,
@@ -360,10 +362,12 @@ export class FinanceReceiptService {
                 '{"documentType":"receipt|invoice|ticket","merchantName":"...","rfc":"...","folio":"...","issuedAt":"YYYY-MM-DD","currency":"MXN","lines":[{"description":"...","quantity":1,"unit":"PZA|KG|G|L|ML","unitPrice":0,"lineTotal":0,"taxRate":0.16,"tax":0}],"subtotal":0,"discounts":0,"tax":0,"total":0,"paymentMethod":"CASH|CARD|TRANSFER|OTHER","confidence":0.9}',
                 'El ticket puede ser una nota de venta o una factura. No inventes datos: usa null cuando no aparezcan.',
                 'issuedAt: usa solo la fecha de compra impresa. El formato es AAAA-MM-DD. Si dice "6 DE MAYO DEL 2022" o "06/05/22", issuedAt = "2022-05-06": año 2022, mes 05, día 06. El número antes de "DE" es el día; no uses el mes como día. Si ves "06/05/22", no pongas 2022-05-05.',
-                'issuedAtRaw: copia literal la fecha impresa, por ejemplo "06/05/22" o "6 DE MAYO DEL 2022". No la conviertas; solo cópiala.',
+                'issuedAtRaw: siempre incluye la fecha impresa literal, por ejemplo "06/05/22" o "6 DE MAYO DEL 2022". Si no hay fecha, usa null. No la conviertas; solo cópiala.',
                 'No uses direcciones, vencimientos de tarjeta, folios ni números de autorización como fecha.',
                 'total: usa el TOTAL impreso en el ticket, no la suma de las líneas. Si no aparece, usa la suma y baja confidence.',
                 'tax: es SOLO el IVA impreso. Busca la línea "IVA" y copia su importe. Si hay "IEPS", no lo sumes. Ejemplo exacto: "IVA 16.0% $ 33.62 $ 5.38" e "IEPS 8.0% $ 83.80 $ 6.70" => tax = 5.38, nunca 12.08. El IEPS no es IVA. Si no hay IVA impreso, tax = 0. No calcules 16%.',
+                'ivaPrinted: copia el importe de IVA impreso; si no hay, null. iepsPrinted: copia el importe de IEPS impreso; si no hay, null. tax debe ser igual a ivaPrinted cuando exista.',
+                'Si el ticket solo muestra IEPS y no muestra una línea IVA, ivaPrinted = null y tax = 0. No pongas el IEPS en ivaPrinted.',
                 'subtotal: solo si el ticket imprime "SUBTOTAL". Si no aparece, omítelo; no pongas el total como subtotal.',
                 'Los importes son los del ticket; si el ticket ya incluye IVA, lineTotal es el importe pagado por la línea.',
                 'Incluye TODAS las líneas de producto, incluso las de importe 0 y las de descuento. No omitas descuentos ni promociones. No agrupes productos repetidos: cada renglón es una línea.',
@@ -400,6 +404,7 @@ export class FinanceReceiptService {
 
       const printedDate = parsePrintedDate(parsed.issuedAtRaw);
       if (printedDate) parsed.issuedAt = printedDate;
+      if (parsed.ivaPrinted !== undefined) parsed.tax = parsed.ivaPrinted;
 
       const confidence =
         parsed.confidence ??
