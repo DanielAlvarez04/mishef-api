@@ -329,6 +329,10 @@ model Organization {
 
   cashSessions  CashSession[]
   cashMovements CashMovement[]
+  financeAccounts   FinanceAccount[]
+  financeCategories FinanceCategory[]
+  financeEntries    FinanceEntry[]
+  financeTransfers  FinanceTransfer[]
   posDevices    PosDevice[]
   posPairings   PosPairing[]
   posDisplays   PosDisplay[]
@@ -384,6 +388,10 @@ model User {
   cashSessionsOpened     CashSession[]           @relation("CashSessionOpenedBy")
   cashSessionsClosed     CashSession[]           @relation("CashSessionClosedBy")
   cashMovements          CashMovement[]
+  financeEntriesCreated  FinanceEntry[]   @relation("FinanceEntryCreatedBy")
+  financeEntriesApproved FinanceEntry[]  @relation("FinanceEntryApprovedBy")
+  financePayments        FinancePayment[]
+  financeTransfers       FinanceTransfer[]
   posDevicesPaired       PosDevice[]             @relation("PosDevicePairedBy")
   posPairingsCreated     PosPairing[]            @relation("PosPairingCreatedBy")
   posDisplaysCreated     PosDisplay[]            @relation("PosDisplayCreatedBy")
@@ -464,6 +472,9 @@ model Branch {
   mercadoPagoTerminals MercadoPagoTerminal[]
   cashSessions         CashSession[]
   cashMovements        CashMovement[]
+  financeAccounts      FinanceAccount[]
+  financeEntries       FinanceEntry[]
+  financeTransfers     FinanceTransfer[]
   dailySequences       BranchDailySequence[]
   posDevices           PosDevice[]
   posPairings          PosPairing[]
@@ -729,6 +740,7 @@ model Item {
   menuItems              MenuItem[]
 
   aiCatalogProposals     AiCatalogProposal[]
+  financeLines           FinanceEntryLine[]
 
   @@unique([organizationId, sku])
   @@index([organizationId, isActive])
@@ -1059,6 +1071,7 @@ model Ingredient {
   wastes                 Waste[]
   purchaseItems          PurchaseItem[]
   supplierProducts       SupplierProduct[]
+  financeLines           FinanceEntryLine[]
 
   @@unique([organizationId, name])
   @@unique([organizationId, sku])
@@ -1649,15 +1662,24 @@ model CashMovement {
   amount         Decimal          @db.Decimal(12, 2)
   reason         String
   userId         String?
+  financeEntryId String?          @unique
+  categoryId     String?
+  supplierId     String?
+  attachmentKey  String?
   createdAt      DateTime         @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
-  session      CashSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
-  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  session      CashSession      @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  user         User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  financeEntry FinanceEntry?    @relation(fields: [financeEntryId], references: [id], onDelete: SetNull)
+  category     FinanceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  supplier     Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
 
   @@index([sessionId])
   @@index([organizationId, createdAt])
+  @@index([categoryId])
+  @@index([supplierId])
 }
 
 /// Consecutivo diario por sucursal para numerar los tickets de venta.
@@ -2577,6 +2599,8 @@ model AiDocument {
   id             String           @id @default(cuid())
   organizationId String
   purchaseId     String?
+  financeEntryId String?
+  documentType   String?
   r2Key          String
   mimeType       String
   pages          Int              @default(1)
@@ -2590,10 +2614,12 @@ model AiDocument {
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  financeEntry FinanceEntry? @relation(fields: [financeEntryId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
   @@index([purchaseId])
+  @@index([financeEntryId])
 }
 
 // ============================================================================
@@ -2622,6 +2648,8 @@ model Supplier {
   organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   products     SupplierProduct[]
   purchases    Purchase[]
+  financeEntries FinanceEntry[]
+  cashMovements  CashMovement[]
 
   @@unique([organizationId, name])
   @@index([organizationId])
@@ -2667,6 +2695,12 @@ model Purchase {
   approvedBy     String?
   approvedAt     DateTime?
   notes          String?
+  financeEntryId String?        @unique
+  subtotal       Decimal?       @db.Decimal(12, 2)
+  tax            Decimal?       @db.Decimal(12, 2)
+  invoiceUuid    String?
+  paymentStatus  String?
+  dueDate        DateTime?
   createdAt      DateTime       @default(now())
   updatedAt      DateTime       @updatedAt
 
@@ -2674,6 +2708,7 @@ model Purchase {
   branch       Branch?        @relation(fields: [branchId], references: [id], onDelete: SetNull)
   supplier     Supplier?      @relation(fields: [supplierId], references: [id], onDelete: SetNull)
   items        PurchaseItem[]
+  financeEntry FinanceEntry?  @relation(fields: [financeEntryId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, status, purchasedAt])
   @@index([branchId, purchasedAt])
@@ -2777,3 +2812,237 @@ model AiAnomalyReview {
   @@index([organizationId, status])
 }
 
+
+// ============================================================================
+// Finanzas (v1)
+// ============================================================================
+
+enum FinanceAccountType {
+  CASH
+  BANK
+  CARD
+  WALLET
+}
+
+enum FinanceCategoryGroup {
+  REVENUE
+  COGS
+  PAYROLL
+  OPEX
+  OCCUPANCY
+  TAX
+  FINANCING
+  CAPEX
+  OTHER
+}
+
+enum FinanceCostBehavior {
+  FIXED
+  VARIABLE
+  MIXED
+}
+
+enum FinanceEntryKind {
+  EXPENSE
+  OTHER_INCOME
+}
+
+enum FinanceEntryDirection {
+  IN
+  OUT
+}
+
+enum FinanceEntryStatus {
+  DRAFT
+  CONFIRMED
+  PAID
+  VOID
+}
+
+enum FinanceEntrySource {
+  MANUAL
+  AI_RECEIPT
+  CASH
+  PURCHASE
+  RECURRING
+  IMPORT
+}
+
+enum FinancePaymentMethod {
+  CASH
+  CARD
+  TRANSFER
+  OTHER
+}
+
+/// Cuenta de dinero del negocio: caja, banco, tarjeta o monedero.
+model FinanceAccount {
+  id             String             @id @default(cuid())
+  organizationId String
+  branchId       String?
+  name           String
+  type           FinanceAccountType
+  currency       String             @default("MXN")
+  openingBalance Decimal            @default(0) @db.Decimal(12, 2)
+  isActive       Boolean            @default(true)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  entries      FinanceEntry[]
+  payments     FinancePayment[]
+  transfersOut FinanceTransfer[] @relation("FinanceTransferFrom")
+  transfersIn  FinanceTransfer[] @relation("FinanceTransferTo")
+
+  @@unique([organizationId, name])
+  @@index([organizationId, branchId, type])
+}
+
+/// Categoría de gasto/ingreso y su lugar en el estado de resultados.
+model FinanceCategory {
+  id              String               @id @default(cuid())
+  organizationId  String
+  name            String
+  group           FinanceCategoryGroup
+  costBehavior    FinanceCostBehavior   @default(VARIABLE)
+  isDeductible    Boolean              @default(true)
+  defaultTaxRate  Decimal?             @db.Decimal(5, 4)
+  isActive        Boolean              @default(true)
+  sortOrder       Int                  @default(0)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  entries       FinanceEntry[]
+  cashMovements CashMovement[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, group, isActive])
+}
+
+/// Gasto u otro ingreso. No guarda ventas: esas viven en Order/Payment.
+model FinanceEntry {
+  id             String               @id @default(cuid())
+  organizationId String
+  branchId       String?
+  kind           FinanceEntryKind
+  direction      FinanceEntryDirection
+  status         FinanceEntryStatus    @default(DRAFT)
+  issueDate      DateTime             @db.Date
+  dueDate        DateTime?            @db.Date
+  paidAt         DateTime?
+  currency       String               @default("MXN")
+  subtotal       Decimal              @default(0) @db.Decimal(12, 2)
+  tax            Decimal              @default(0) @db.Decimal(12, 2)
+  total          Decimal              @default(0) @db.Decimal(12, 2)
+  categoryId     String?
+  accountId      String?
+  supplierId     String?
+  customerName   String?
+  description    String
+  reference      String?
+  source         FinanceEntrySource   @default(MANUAL)
+  sourceId       String?
+  documentKey    String?
+  documentMime   String?
+  cfdiUuid       String?
+  rfc            String?
+  notes          String?
+  createdById    String?
+  approvedById   String?
+  approvedAt     DateTime?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  category     FinanceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  account      FinanceAccount?  @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  supplier     Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  createdBy    User?            @relation("FinanceEntryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy   User?            @relation("FinanceEntryApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+
+  lines        FinanceEntryLine[]
+  payments     FinancePayment[]
+  cashMovement CashMovement?
+  purchase     Purchase?
+  aiDocuments  AiDocument[]
+
+  @@index([organizationId, issueDate, kind, status])
+  @@index([organizationId, branchId, issueDate])
+  @@index([accountId, issueDate])
+  @@index([categoryId, issueDate])
+  @@index([supplierId, issueDate])
+}
+
+model FinanceEntryLine {
+  id          String    @id @default(cuid())
+  entryId     String
+  description String
+  quantity    Decimal   @default(1) @db.Decimal(12, 4)
+  unit        UnitCode?
+  unitPrice   Decimal   @default(0) @db.Decimal(12, 6)
+  subtotal    Decimal   @default(0) @db.Decimal(12, 2)
+  taxRate     Decimal?  @db.Decimal(5, 4)
+  tax         Decimal   @default(0) @db.Decimal(12, 2)
+  total       Decimal   @default(0) @db.Decimal(12, 2)
+  ingredientId String?
+  itemId      String?
+  createdAt   DateTime  @default(now())
+
+  entry      FinanceEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  ingredient Ingredient?  @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+  item       Item?        @relation(fields: [itemId], references: [id], onDelete: SetNull)
+
+  @@index([entryId])
+  @@index([ingredientId])
+  @@index([itemId])
+}
+
+/// Pago total o parcial de un gasto/ingreso.
+model FinancePayment {
+  id          String               @id @default(cuid())
+  entryId     String
+  accountId   String
+  amount      Decimal              @db.Decimal(12, 2)
+  paidAt      DateTime
+  method      FinancePaymentMethod @default(CASH)
+  reference   String?
+  createdById String?
+  createdAt   DateTime             @default(now())
+
+  entry     FinanceEntry   @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  account   FinanceAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  createdBy User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([entryId])
+  @@index([accountId, paidAt])
+}
+
+/// Traspaso entre cuentas. No afecta utilidad.
+model FinanceTransfer {
+  id             String   @id @default(cuid())
+  organizationId String
+  branchId       String?
+  fromAccountId  String
+  toAccountId    String
+  amount         Decimal  @db.Decimal(12, 2)
+  fee            Decimal  @default(0) @db.Decimal(12, 2)
+  reference      String?
+  occurredAt     DateTime @default(now())
+  createdById    String?
+  createdAt      DateTime @default(now())
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?        @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  fromAccount  FinanceAccount @relation("FinanceTransferFrom", fields: [fromAccountId], references: [id], onDelete: Restrict)
+  toAccount    FinanceAccount @relation("FinanceTransferTo", fields: [toAccountId], references: [id], onDelete: Restrict)
+  createdBy    User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, occurredAt])
+  @@index([fromAccountId])
+  @@index([toAccountId])
+}

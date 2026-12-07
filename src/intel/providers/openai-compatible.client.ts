@@ -194,6 +194,81 @@ export class OpenAiCompatibleClient {
     };
   }
 
+  /**
+   * Lectura de documentos para Finanzas.
+   *
+   * A diferencia de `completeVision`, no manda `chat_template_kwargs` (es
+   * específico de NVIDIA) y acepta imágenes o PDF como data URI. Se usa con
+   * DeepSeek para fotos y con Claude Haiku para PDF.
+   */
+  async completeDocument(params: {
+    baseUrl: string;
+    apiKey: string;
+    model: string;
+    prompt: string;
+    dataUri: string;
+    maxTokens?: number;
+    signal?: AbortSignal;
+  }): Promise<IntelCompletion> {
+    const response = await fetch(`${params.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: params.prompt },
+              { type: 'image_url', image_url: { url: params.dataUri } },
+            ],
+          },
+        ],
+        stream: false,
+        temperature: 0,
+        max_tokens: params.maxTokens ?? 3000,
+      }),
+      signal: params.signal,
+    });
+
+    if (!response.ok) {
+      const body = await response.text().catch(() => '');
+      this.logger.error(
+        `Proveedor de documentos respondió ${response.status}: ${redactPii(body).slice(0, 300)}`,
+      );
+      throw new Error(
+        `El proveedor de documentos respondió ${response.status}`,
+      );
+    }
+
+    const json = (await response.json()) as {
+      choices?: Array<{
+        message?: { content?: string | null };
+        finish_reason?: string;
+      }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+      };
+    };
+
+    const choice = json.choices?.[0];
+
+    return {
+      content:
+        typeof choice?.message?.content === 'string'
+          ? choice.message.content
+          : null,
+      toolCalls: [],
+      tokensIn: json.usage?.prompt_tokens,
+      tokensOut: json.usage?.completion_tokens,
+      finishReason: choice?.finish_reason,
+    };
+  }
+
   async *streamChat(params: {    baseUrl: string;
     apiKey: string;
     model: string;

@@ -30,6 +30,10 @@ export const PERMISSIONS = {
   'purchases:read': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
   'purchases:manage': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
   'purchases:review': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
+  'finance:read': ['ADMIN', 'SUPERVISOR', 'CASHIER', 'INVENTORY_MANAGER'],
+  'finance:manage': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
+  'finance:approve': ['ADMIN', 'SUPERVISOR'],
+  'finance:receipts': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
   'reports:read': ['ADMIN', 'CASHIER'],
   'reports:read:operations': [
     'ADMIN',
