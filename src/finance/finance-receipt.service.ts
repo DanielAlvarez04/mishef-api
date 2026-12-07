@@ -76,6 +76,7 @@ const receiptSchema = z.object({
   rfc: optionalText,
   folio: optionalText,
   issuedAt: optionalText,
+  issuedAtRaw: optionalText,
   currency: optionalText,
   lines: z.array(lineSchema).default([]),
   subtotal: optionalNumber,
@@ -85,6 +86,79 @@ const receiptSchema = z.object({
   paymentMethod: optionalText,
   confidence: optionalConfidence,
 });
+
+const MONTHS: Record<string, number> = {
+  enero: 1,
+  febrero: 2,
+  marzo: 3,
+  abril: 4,
+  mayo: 5,
+  junio: 6,
+  julio: 7,
+  agosto: 8,
+  septiembre: 9,
+  setiembre: 9,
+  octubre: 10,
+  noviembre: 11,
+  diciembre: 12,
+};
+
+function isoDate(year: number, month: number, day: number): string | null {
+  if (!year || !month || !day) return null;
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Corrige la fecha con el texto impreso.
+ *
+ * El modelo de visión a veces convierte mal `06/05/22`; si copiamos la fecha
+ * literal, aquí la interpretamos siempre con el día primero.
+ */
+function parsePrintedDate(raw: string | undefined): string | null {
+  if (!raw) return null;
+
+  const text = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+  const iso = text.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  if (iso) {
+    return isoDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  }
+
+  const numeric = text.match(/\b(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})\b/);
+  if (numeric) {
+    const day = Number(numeric[1]);
+    const month = Number(numeric[2]);
+    let year = Number(numeric[3]);
+    if (year < 100) year += 2000;
+    return isoDate(year, month, day);
+  }
+
+  const named = text.match(
+    /\b(\d{1,2})\s+de\s+([a-z]+)\s+(?:del?\s+)?(\d{4})\b/,
+  );
+  if (named) {
+    const day = Number(named[1]);
+    const month = MONTHS[named[2]];
+    if (month) return isoDate(Number(named[3]), month, day);
+  }
+
+  return null;
+}
 
 function stripJson(content: string): string {
   const start = content.indexOf('{');
@@ -286,6 +360,7 @@ export class FinanceReceiptService {
                 '{"documentType":"receipt|invoice|ticket","merchantName":"...","rfc":"...","folio":"...","issuedAt":"YYYY-MM-DD","currency":"MXN","lines":[{"description":"...","quantity":1,"unit":"PZA|KG|G|L|ML","unitPrice":0,"lineTotal":0,"taxRate":0.16,"tax":0}],"subtotal":0,"discounts":0,"tax":0,"total":0,"paymentMethod":"CASH|CARD|TRANSFER|OTHER","confidence":0.9}',
                 'El ticket puede ser una nota de venta o una factura. No inventes datos: usa null cuando no aparezcan.',
                 'issuedAt: usa solo la fecha de compra impresa. El formato es AAAA-MM-DD. Si dice "6 DE MAYO DEL 2022" o "06/05/22", issuedAt = "2022-05-06": año 2022, mes 05, día 06. El número antes de "DE" es el día; no uses el mes como día. Si ves "06/05/22", no pongas 2022-05-05.',
+                'issuedAtRaw: copia literal la fecha impresa, por ejemplo "06/05/22" o "6 DE MAYO DEL 2022". No la conviertas; solo cópiala.',
                 'No uses direcciones, vencimientos de tarjeta, folios ni números de autorización como fecha.',
                 'total: usa el TOTAL impreso en el ticket, no la suma de las líneas. Si no aparece, usa la suma y baja confidence.',
                 'tax: es SOLO el IVA impreso. Busca la línea "IVA" y copia su importe. Si hay "IEPS", no lo sumes. Ejemplo exacto: "IVA 16.0% $ 33.62 $ 5.38" e "IEPS 8.0% $ 83.80 $ 6.70" => tax = 5.38, nunca 12.08. El IEPS no es IVA. Si no hay IVA impreso, tax = 0. No calcules 16%.',
@@ -322,6 +397,9 @@ export class FinanceReceiptService {
       const parsed = receiptSchema.parse(
         JSON.parse(stripJson(completion.content)),
       );
+
+      const printedDate = parsePrintedDate(parsed.issuedAtRaw);
+      if (printedDate) parsed.issuedAt = printedDate;
 
       const confidence =
         parsed.confidence ??

@@ -176,6 +176,7 @@ async function main() {
             merchantName: data.merchantName,
             rfc: data.rfc,
             issuedAt: data.issuedAt,
+            issuedAtRaw: data.issuedAtRaw,
             total: data.total,
             subtotal: data.subtotal,
             tax: data.tax,

@@ -233,7 +233,7 @@ export class OpenAiCompatibleClient {
         max_tokens: params.maxTokens ?? 6000,
         // Nemotron Super VL razona por defecto; sin esto consume el
         // presupuesto y puede devolver `content` vacío.
-        ...(isNvidia ? { reasoning_effort: 'none' } : {}),
+        ...(isNvidia ? { reasoning_effort: 'none', seed: 42 } : {}),
       }),
       signal: params.signal,
     });
