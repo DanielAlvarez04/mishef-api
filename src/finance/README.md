@@ -55,6 +55,12 @@ contador; no sustituye la declaración.
 | `finance:manage` | ADMIN, SUPERVISOR, CASHIER |
 | `finance:approve` | ADMIN, SUPERVISOR |
 | `finance:receipts` | ADMIN, SUPERVISOR, CASHIER |
+| `finance:reports` | ADMIN, SUPERVISOR, INVENTORY_MANAGER |
+| `finance:config` | ADMIN |
+
+`finance:reports` cubre P&L, IVA y gasto por proveedor. El cajero conserva
+movimientos, gastos, ingresos y caja, pero no ve utilidad ni reportes fiscales.
+`INVENTORY_MANAGER` funciona como perfil de contador: lee reportes y no edita.
 
 ## Caja
 
@@ -105,6 +111,18 @@ migración `20261207130000_finance_module` se validó en una base separada
 los datos. Antes de llevar Finanzas a la base principal, reconcilia el historial
 (crea una rama de migraciones desde `master` y aplica solo el diff de Finanzas,
 o usa `prisma migrate diff` contra una copia) y prueba en staging.
+
+## Validación y demo
+
+```bash
+npm run finance:demo       # cuentas, categorías y 3 movimientos de ejemplo
+npm run finance:validate   # P&L, flujo, IVA y sucursal con un periodo conocido
+npm run finance:e2e        # gasto manual, caja, imagen, P&L e IVA
+```
+
+`finance:validate` y `finance:e2e` levantan sus propios datos y los limpian al
+terminar. El E2E admite un PDF real con
+`FINANCE_PDF_FIXTURE=C:\ruta\ticket.pdf`; sin ese archivo omite la prueba PDF.
 
 ## Fuera de v1
 
