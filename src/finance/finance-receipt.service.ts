@@ -49,6 +49,12 @@ const optionalNumber = z.preprocess(
   z.coerce.number().nonnegative().optional(),
 );
 
+/** Para líneas de descuento: el IVA puede venir negativo. */
+const optionalSignedNumber = z.preprocess(
+  (value) => (value === null || value === '' ? undefined : value),
+  z.coerce.number().optional(),
+);
+
 const optionalConfidence = z.preprocess(
   (value) => (value === null || value === '' ? undefined : value),
   z.coerce.number().min(0).max(1).optional(),
@@ -58,10 +64,10 @@ const lineSchema = z.object({
   description: z.string().trim().min(1),
   quantity: z.coerce.number().optional(),
   unit: optionalText,
-  unitPrice: optionalNumber,
+  unitPrice: optionalSignedNumber,
   lineTotal: z.coerce.number(),
-  taxRate: optionalNumber,
-  tax: optionalNumber,
+  taxRate: optionalSignedNumber,
+  tax: optionalSignedNumber,
 });
 
 const receiptSchema = z.object({
@@ -279,11 +285,18 @@ export class FinanceReceiptService {
                 'Forma:',
                 '{"documentType":"receipt|invoice|ticket","merchantName":"...","rfc":"...","folio":"...","issuedAt":"YYYY-MM-DD","currency":"MXN","lines":[{"description":"...","quantity":1,"unit":"PZA|KG|G|L|ML","unitPrice":0,"lineTotal":0,"taxRate":0.16,"tax":0}],"subtotal":0,"discounts":0,"tax":0,"total":0,"paymentMethod":"CASH|CARD|TRANSFER|OTHER","confidence":0.9}',
                 'El ticket puede ser una nota de venta o una factura. No inventes datos: usa null cuando no aparezcan.',
-                'issuedAt: usa solo la fecha de compra impresa. DD/MM/AA se interpreta con el día primero: 04/02/22 = 2022-02-04.',
+                'issuedAt: usa solo la fecha de compra impresa. El formato es AAAA-MM-DD. Si dice "6 DE MAYO DEL 2022" o "06/05/22", issuedAt = "2022-05-06": año 2022, mes 05, día 06. El número antes de "DE" es el día; no uses el mes como día. Si ves "06/05/22", no pongas 2022-05-05.',
                 'No uses direcciones, vencimientos de tarjeta, folios ni números de autorización como fecha.',
+                'total: usa el TOTAL impreso en el ticket, no la suma de las líneas. Si no aparece, usa la suma y baja confidence.',
+                'tax: es SOLO el IVA impreso. Busca la línea "IVA" y copia su importe. Si hay "IEPS", no lo sumes. Ejemplo exacto: "IVA 16.0% $ 33.62 $ 5.38" e "IEPS 8.0% $ 83.80 $ 6.70" => tax = 5.38, nunca 12.08. El IEPS no es IVA. Si no hay IVA impreso, tax = 0. No calcules 16%.',
+                'subtotal: solo si el ticket imprime "SUBTOTAL". Si no aparece, omítelo; no pongas el total como subtotal.',
                 'Los importes son los del ticket; si el ticket ya incluye IVA, lineTotal es el importe pagado por la línea.',
-                'Incluye todas las líneas de producto. No incluyas IVA, subtotal, total, cambio, propina ni encabezados como productos.',
-                'La suma de lineTotal debe coincidir con total; si no coincide, baja confidence.',
+                'Incluye TODAS las líneas de producto, incluso las de importe 0 y las de descuento. No omitas descuentos ni promociones. No agrupes productos repetidos: cada renglón es una línea.',
+                'No incluyas encabezados ni datos de control como líneas: TDA, OP#, TE#, TR#, cajero, caja, fecha, hora, folio, RFC, dirección, teléfono, "ARTICULOS VENDIDOS", "TOTAL", "IVA", "IEPS", "CAMBIO", "EFECTIVO", "PROPINA" ni "PAGO".',
+                'Si un renglón tiene descuento, usa el importe neto en lineTotal. Si el ticket muestra un descuento global (p. ej. "Compra 2/3 gratis 1/2 @ -87.50"), ponlo en discounts como 87.50 y no agregues además una línea negativa por ese descuento.',
+                'paymentMethod: efectivo = CASH; débito/crédito/tarjeta = CARD; transferencia = TRANSFER.',
+                'rfc: solo el RFC de 12-13 caracteres; no pongas el nombre del negocio ni la dirección.',
+                'Si la suma de lineTotal no coincide con total, conserva el total impreso y baja confidence a 0.3 o menos. Si el ticket dice "ARTICULOS VENDIDOS N" y extraes menos de N líneas, baja confidence a 0.4 o menos.',
               ].join(' '),
             });
           } catch (error) {
