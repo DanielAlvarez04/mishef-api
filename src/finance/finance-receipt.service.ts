@@ -84,6 +84,7 @@ const receiptSchema = z.object({
   tax: optionalNumber,
   ivaPrinted: optionalNumber,
   iepsPrinted: optionalNumber,
+  taxLabel: optionalText,
   total: optionalNumber,
   paymentMethod: optionalText,
   confidence: optionalConfidence,
@@ -160,6 +161,13 @@ function parsePrintedDate(raw: string | undefined): string | null {
   }
 
   return null;
+}
+
+const HEADER_LINE =
+  /^(tda\s*[:#]|op#|te#|tr#|tc#|ticket\s*#|folio|cajero|caja|fecha|hora|rfc|tel[eé]fono|direcci[oó]n|art[ií]culos\s+vendidos|total\b|subtotal\b|iva\b|ieps\b|cambio\b|efectivo\b|propina\b|pago\b|tarjeta\b)/i;
+
+function isHeaderLine(description: string): boolean {
+  return HEADER_LINE.test(description.trim());
 }
 
 function stripJson(content: string): string {
@@ -367,11 +375,11 @@ export class FinanceReceiptService {
                 'total: usa el TOTAL impreso en el ticket, no la suma de las líneas. Si no aparece, usa la suma y baja confidence.',
                 'tax: es SOLO el IVA impreso. Busca la línea "IVA" y copia su importe. Si hay "IEPS", no lo sumes. Ejemplo exacto: "IVA 16.0% $ 33.62 $ 5.38" e "IEPS 8.0% $ 83.80 $ 6.70" => tax = 5.38, nunca 12.08. El IEPS no es IVA. Si no hay IVA impreso, tax = 0. No calcules 16%.',
                 'ivaPrinted: copia el importe de IVA impreso; si no hay, null. iepsPrinted: copia el importe de IEPS impreso; si no hay, null. tax debe ser igual a ivaPrinted cuando exista.',
-                'Si el ticket solo muestra IEPS y no muestra una línea IVA, ivaPrinted = null y tax = 0. No pongas el IEPS en ivaPrinted.',
+                'taxLabel: "IVA" si el ticket solo muestra IVA; "IEPS" si solo muestra IEPS; "BOTH" si muestra IVA e IEPS; "NONE" si no muestra impuestos. Si taxLabel es IEPS o NONE, tax = 0 e ivaPrinted = null. No pongas el IEPS en ivaPrinted.',
                 'subtotal: solo si el ticket imprime "SUBTOTAL". Si no aparece, omítelo; no pongas el total como subtotal.',
                 'Los importes son los del ticket; si el ticket ya incluye IVA, lineTotal es el importe pagado por la línea.',
                 'Incluye TODAS las líneas de producto, incluso las de importe 0 y las de descuento. No omitas descuentos ni promociones. No agrupes productos repetidos: cada renglón es una línea.',
-                'No incluyas encabezados ni datos de control como líneas: TDA, OP#, TE#, TR#, cajero, caja, fecha, hora, folio, RFC, dirección, teléfono, "ARTICULOS VENDIDOS", "TOTAL", "IVA", "IEPS", "CAMBIO", "EFECTIVO", "PROPINA" ni "PAGO".',
+                'No incluyas encabezados ni datos de control como líneas: TDA, OP#, TE#, TR#, TC#, cajero, caja, fecha, hora, folio, RFC, dirección, teléfono, "ARTICULOS VENDIDOS", "TOTAL", "IVA", "IEPS", "CAMBIO", "EFECTIVO", "PROPINA" ni "PAGO". Si una línea no tiene un producto y un precio, no la incluyas.',
                 'Si un renglón tiene descuento, usa el importe neto en lineTotal. Si el ticket muestra un descuento global (p. ej. "Compra 2/3 gratis 1/2 @ -87.50"), ponlo en discounts como 87.50 y no agregues además una línea negativa por ese descuento.',
                 'paymentMethod: efectivo = CASH; débito/crédito/tarjeta = CARD; transferencia = TRANSFER.',
                 'rfc: solo el RFC de 12-13 caracteres; no pongas el nombre del negocio ni la dirección.',
@@ -404,7 +412,18 @@ export class FinanceReceiptService {
 
       const printedDate = parsePrintedDate(parsed.issuedAtRaw);
       if (printedDate) parsed.issuedAt = printedDate;
-      if (parsed.ivaPrinted !== undefined) parsed.tax = parsed.ivaPrinted;
+
+      const taxLabel = parsed.taxLabel?.trim().toUpperCase();
+      if (taxLabel === 'IEPS' || taxLabel === 'NONE') {
+        parsed.tax = 0;
+        parsed.ivaPrinted = undefined;
+      } else if (parsed.ivaPrinted !== undefined) {
+        parsed.tax = parsed.ivaPrinted;
+      }
+
+      parsed.lines = parsed.lines.filter(
+        (line) => !isHeaderLine(line.description),
+      );
 
       const confidence =
         parsed.confidence ??

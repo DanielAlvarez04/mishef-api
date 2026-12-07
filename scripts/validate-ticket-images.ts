@@ -182,6 +182,7 @@ async function main() {
             tax: data.tax,
             ivaPrinted: data.ivaPrinted,
             iepsPrinted: data.iepsPrinted,
+            taxLabel: data.taxLabel,
             discounts: data.discounts,
             paymentMethod: data.paymentMethod,
             confidence: data.confidence,
