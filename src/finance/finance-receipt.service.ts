@@ -272,7 +272,7 @@ export class FinanceReceiptService {
               apiKey: resolved.apiKey,
               model: resolved.model,
               dataUri,
-              maxTokens: 3500,
+              maxTokens: 6000,
               prompt: [
                 'Eres un extractor de tickets y facturas de gastos de un restaurante mexicano.',
                 'Devuelve SOLO un objeto JSON válido, sin Markdown ni explicaciones.',
@@ -406,6 +406,12 @@ export class FinanceReceiptService {
       });
 
       this.logger.warn(`No se pudo leer el ticket ${id}: ${message}`);
+
+      if (/respondió\s+(401|403|429|5\d\d)/i.test(message)) {
+        throw new ServiceUnavailableException(
+          'La IA no está disponible en este momento. Intenta más tarde o captura el gasto manualmente.',
+        );
+      }
 
       throw new BadRequestException(
         'No se pudo leer el ticket. Revisa la imagen o captúralo manualmente.',

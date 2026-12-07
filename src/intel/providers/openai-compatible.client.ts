@@ -210,6 +210,7 @@ export class OpenAiCompatibleClient {
     maxTokens?: number;
     signal?: AbortSignal;
   }): Promise<IntelCompletion> {
+    const isNvidia = params.baseUrl.includes('integrate.api.nvidia.com');
     const response = await fetch(`${params.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -229,7 +230,10 @@ export class OpenAiCompatibleClient {
         ],
         stream: false,
         temperature: 0,
-        max_tokens: params.maxTokens ?? 3000,
+        max_tokens: params.maxTokens ?? 6000,
+        // Nemotron Super VL razona por defecto; sin esto consume el
+        // presupuesto y puede devolver `content` vacío.
+        ...(isNvidia ? { reasoning_effort: 'none' } : {}),
       }),
       signal: params.signal,
     });
