@@ -40,6 +40,10 @@ import { MediaModule } from './media/media.module';
 import { ReceiptsModule } from './receipts/receipts.module';
 import { ImageServiceModule } from './image-service/image-service.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
+import { IntelModule } from './intel/intel.module';
+import { SuppliersModule } from './suppliers/suppliers.module';
+import { PurchasesModule } from './purchases/purchases.module';
+import { FinanceModule } from './finance/finance.module';
 
 @Module({
   imports: [
@@ -80,6 +84,10 @@ import { OnboardingModule } from './onboarding/onboarding.module';
     ReceiptsModule,
     ImageServiceModule,
     FiscalModule,
+    IntelModule,
+    SuppliersModule,
+    PurchasesModule,
+    FinanceModule,
     HealthModule,
   ],
   controllers: [],

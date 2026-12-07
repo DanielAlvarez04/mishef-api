@@ -29,15 +29,34 @@ export const PERMISSIONS = {
   'cash:manage': ['ADMIN', 'CASHIER'],
   'inventory:manage': ['ADMIN', 'INVENTORY_MANAGER'],
   'inventory:adjust': ['ADMIN', 'INVENTORY_MANAGER'],
+  'suppliers:manage': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
+  'purchases:read': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
+  'purchases:manage': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
+  'purchases:review': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
+  'finance:read': ['ADMIN', 'SUPERVISOR', 'CASHIER', 'INVENTORY_MANAGER'],
+  'finance:manage': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
+  'finance:approve': ['ADMIN', 'SUPERVISOR'],
+  'finance:receipts': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
+  'finance:config': ['ADMIN'],
+  /**
+   * Estado de resultados y reportes fiscales (P&L, IVA y gasto por
+   * proveedor). Caja no lo necesita: el cajero ve movimientos y caja, pero no
+   * utilidad ni margen. ADMIN y SUPERVISOR lo ven; INVENTORY_MANAGER actúa
+   * como perfil de contador en solo lectura.
+   */
+  'finance:reports': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
   'reports:read': ['ADMIN', 'CASHIER'],
   'reports:read:operations': [
     'ADMIN',
     'WAITER',
     'KITCHEN',
     'INVENTORY_MANAGER',
+    'SUPERVISOR',
   ],
-  /** Costos y márgenes: ADMIN, CASHIER e INVENTORY_MANAGER. */
-  'costs:read': ['ADMIN', 'CASHIER', 'INVENTORY_MANAGER'],
+  /** Costos y márgenes: ADMIN, CASHIER, INVENTORY_MANAGER y SUPERVISOR. */
+  'costs:read': ['ADMIN', 'CASHIER', 'INVENTORY_MANAGER', 'SUPERVISOR'],
+  /** Copiloto y capa Intel. */
+  'intel:use': ['ADMIN', 'INVENTORY_MANAGER', 'SUPERVISOR'],
   /** Checador: cualquier miembro activo puede marcar su entrada y salida. */
   'attendance:clock': [
     'ADMIN',
@@ -45,6 +64,7 @@ export const PERMISSIONS = {
     'KITCHEN',
     'CASHIER',
     'INVENTORY_MANAGER',
+    'SUPERVISOR',
   ],
   /** Ver turnos del equipo y reparto de propinas. */
   'attendance:read': ['ADMIN', 'CASHIER'],

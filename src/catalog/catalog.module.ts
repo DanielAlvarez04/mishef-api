@@ -35,6 +35,10 @@ import { UnitsController } from './units.controller';
     IngredientQuantitiesService,
     IngredientOptionGroupsService,
   ],
-  exports: [CatalogEntriesService, IngredientOptionGroupsService],
+  exports: [
+    CatalogEntriesService,
+    IngredientOptionGroupsService,
+    ItemsService,
+  ],
 })
 export class CatalogModule {}

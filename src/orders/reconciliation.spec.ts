@@ -17,6 +17,9 @@ function build(options: {
     membership: {
       findFirst: jest.fn().mockResolvedValue(null),
     },
+    organization: {
+      findUnique: jest.fn().mockResolvedValue({ pricesIncludeTax: true }),
+    },
     $transaction: jest
       .fn()
       .mockRejectedValue(options.transactionError ?? new Error('stop')),

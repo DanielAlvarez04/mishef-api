@@ -85,6 +85,13 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     default: true,
   },
   {
+    key: "finance",
+    label: "Finanzas",
+    group: "application",
+    path: "/finance",
+    default: false,
+  },
+  {
     key: "attendance",
     label: "Asistencia",
     group: "application",
@@ -208,6 +215,7 @@ export function featureForPath(path: string): string | null {
  */
 const API_FEATURE_PATHS: Array<[string, string]> = [
   ["/reports", "reports"],
+  ["/finance", "finance"],
   ["/purchases", "purchases"],
   ["/suppliers", "suppliers"],
   ["/intel", "intel"],

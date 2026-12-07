@@ -27,6 +27,7 @@ enum Role {
   KITCHEN
   CASHIER
   INVENTORY_MANAGER
+  SUPERVISOR
 }
 
 enum OrderStatus {
@@ -224,6 +225,7 @@ enum InventoryMovementType {
   CONSUMPTION
   RETURN
   PRODUCTION
+  PURCHASE
 }
 
 enum TwoFactorPurpose {
@@ -338,6 +340,8 @@ model Organization {
   latitude            Decimal?           @db.Decimal(10, 7)
   longitude           Decimal?           @db.Decimal(10, 7)
   isActive            Boolean            @default(true)
+  /// Activa la capa Intel (IA) para este negocio.
+  intelEnabled        Boolean            @default(false)
   /// Modo práctica: no se registra analítica de operación mientras esté activo.
   practiceMode        Boolean            @default(false)
   /// Fin automático del modo práctica (48 h desde el alta). `null` = manual.
@@ -396,6 +400,8 @@ model Organization {
   payments                Payment[]
   inventoryMovements      InventoryMovement[]
   wastes                  Waste[]
+  suppliers               Supplier[]
+  purchases               Purchase[]
   auditLogs               AuditLog[]
   categories              Category[]
   categoryOverrides       CategoryOverride[]
@@ -413,6 +419,18 @@ model Organization {
   kitchenPositions        KitchenPosition[]
   kitchenCourses          KitchenCourse[]
 
+  // Intel (IA)
+  aiProviderConfig   AiProviderConfig?
+  aiConversations    AiConversation[]
+  aiUsage            AiUsage[]
+  aiPendingActions   AiPendingAction[]
+  aiRuns             AiRun[]
+  aiNotifications    AiNotification[]
+  aiDocuments        AiDocument[]
+  aiCatalogProposals AiCatalogProposal[]
+  aiSuggestionEvents AiSuggestionEvent[]
+  aiAnomalyReviews   AiAnomalyReview[]
+
   mercadoPagoConnection MercadoPagoConnection?
   mercadoPagoTerminals  MercadoPagoTerminal[]
   subscription          OrganizationSubscription?
@@ -420,6 +438,10 @@ model Organization {
 
   cashSessions          CashSession[]
   cashMovements         CashMovement[]
+  financeAccounts       FinanceAccount[]
+  financeCategories     FinanceCategory[]
+  financeEntries        FinanceEntry[]
+  financeTransfers      FinanceTransfer[]
   cashCuts              CashCut[]
   posDevices            PosDevice[]
   posPairings           PosPairing[]
@@ -487,6 +509,10 @@ model User {
   cashSessionsClosed            CashSession[]           @relation("CashSessionClosedBy")
   cashMovements                 CashMovement[]
   cashCuts                      CashCut[]
+  financeEntriesCreated         FinanceEntry[]          @relation("FinanceEntryCreatedBy")
+  financeEntriesApproved        FinanceEntry[]          @relation("FinanceEntryApprovedBy")
+  financePayments               FinancePayment[]
+  financeTransfers              FinanceTransfer[]
   posDevicesPaired              PosDevice[]             @relation("PosDevicePairedBy")
   posPairingsCreated            PosPairing[]            @relation("PosPairingCreatedBy")
   posDisplaysCreated            PosDisplay[]            @relation("PosDisplayCreatedBy")
@@ -499,6 +525,7 @@ model User {
   attendanceEvents              AttendanceEvent[]
   scheduleEntries               ScheduleEntry[]
   wastes                        Waste[]
+  aiConversations               AiConversation[]
 
   @@index([isActive])
   @@index([username])
@@ -572,12 +599,16 @@ model Branch {
   presentationStocks IngredientPresentationStock[]
   movements          InventoryMovement[]
   wastes             Waste[]
+  purchases          Purchase[]
   orders             Order[]
   payments           Payment[]
 
   mercadoPagoTerminals  MercadoPagoTerminal[]
   cashSessions          CashSession[]
   cashMovements         CashMovement[]
+  financeAccounts       FinanceAccount[]
+  financeEntries        FinanceEntry[]
+  financeTransfers      FinanceTransfer[]
   cashCuts              CashCut[]
   dailySequences        BranchDailySequence[]
   posDevices            PosDevice[]
@@ -810,6 +841,12 @@ model Item {
   catalogEntryId   String?  @unique
   name             String
   description      String?
+  /// Alérgenos declarados del artículo (texto libre controlado por el negocio).
+  allergens        String[] @default([])
+  /// Traducciones del nombre y la descripción (`{ "en": { "name": "...", "description": "..." } }`).
+  translations     Json?
+  /// Copy corto para menús, redes o carta (nunca se publica sin aprobación).
+  marketingCopy    String?
   sku              String? // Código interno / importación CSV
   price            Decimal  @db.Decimal(12, 2) // Precio final con IVA incluido
   /// Costo manual cuando el artículo no tiene receta (productos de reventa).
@@ -848,6 +885,9 @@ model Item {
   comboComponents        ComboComponent[]          @relation("ComboComponents")
   componentOf            ComboComponent[]          @relation("ComboPartOf")
   menuItems              MenuItem[]
+
+  aiCatalogProposals AiCatalogProposal[]
+  financeLines       FinanceEntryLine[]
 
   @@unique([organizationId, sku])
   @@index([organizationId, isActive])
@@ -1207,6 +1247,9 @@ model Ingredient {
   optionGroups           OptionGroup[]
   branchStocks           BranchStock[]
   wastes                 Waste[]
+  purchaseItems          PurchaseItem[]
+  supplierProducts       SupplierProduct[]
+  financeLines           FinanceEntryLine[]
 
   @@unique([organizationId, name])
   @@unique([organizationId, sku])
@@ -1414,30 +1457,30 @@ model Recipe {
 }
 
 model RecipeIngredient {
-  id             String  @id @default(cuid())
-  recipeId       String
+  id                  String  @id @default(cuid())
+  recipeId            String
   /// Insumo default del slot (puede cambiarse al pedir entre las alternativas).
-  ingredientId   String
+  ingredientId        String
   /// Presentación por defecto del insumo.
-  presentationId String?
+  presentationId      String?
   /// `null` = común a todas las presentaciones; si no, solo a esa.
-  variantId      String?
+  variantId           String?
   /// Presentación del insumo producido a la que aplica la línea.
   scopePresentationId String?
   /// Nombre del slot (ej. "Leche"); si falta se usa el nombre del insumo.
-  label          String?
-  quantity       Decimal @db.Decimal(12, 4) // Cantidad en la unidad canónica del ingrediente
-  isOptional     Boolean @default(false)
-  sortOrder      Int     @default(0)
+  label               String?
+  quantity            Decimal @db.Decimal(12, 4) // Cantidad en la unidad canónica del ingrediente
+  isOptional          Boolean @default(false)
+  sortOrder           Int     @default(0)
 
-  recipe        Recipe                      @relation(fields: [recipeId], references: [id], onDelete: Cascade)
-  ingredient    Ingredient                  @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
-  presentation  IngredientPresentation?     @relation("RecipeIngredientPresentation", fields: [presentationId], references: [id], onDelete: SetNull)
-  scopePresentation IngredientPresentation? @relation("RecipeIngredientScope", fields: [scopePresentationId], references: [id], onDelete: Cascade)
-  variant       ItemVariant?                @relation(fields: [variantId], references: [id], onDelete: Cascade)
-  options       RecipeIngredientOption[]
-  orderChoices  OrderItemIngredientChoice[]
-  optionEffects ItemOptionEffect[]
+  recipe            Recipe                      @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  ingredient        Ingredient                  @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  presentation      IngredientPresentation?     @relation("RecipeIngredientPresentation", fields: [presentationId], references: [id], onDelete: SetNull)
+  scopePresentation IngredientPresentation?     @relation("RecipeIngredientScope", fields: [scopePresentationId], references: [id], onDelete: Cascade)
+  variant           ItemVariant?                @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  options           RecipeIngredientOption[]
+  orderChoices      OrderItemIngredientChoice[]
+  optionEffects     ItemOptionEffect[]
 
   @@index([recipeId, variantId])
   @@index([recipeId, scopePresentationId])
@@ -1525,42 +1568,42 @@ model InventoryMovement {
 // ============================================================================
 
 model Order {
-  id              String       @id @default(cuid())
-  organizationId  String?
-  branchId        String?
+  id               String       @id @default(cuid())
+  organizationId   String?
+  branchId         String?
   /// Grupo de mesas al que pertenece la cuenta, si está unida a otras mesas.
-  groupId         String?
-  tableNumber     String?
+  groupId          String?
+  tableNumber      String?
   /// Número de comensales de la mesa (1–20).
-  partySize       Int          @default(1)
-  isTakeaway      Boolean      @default(false)
+  partySize        Int          @default(1)
+  isTakeaway       Boolean      @default(false)
   /// Canal de venta; `isTakeaway` se conserva por compatibilidad histórica.
-  channel         OrderChannel @default(DINE_IN)
-  customerName    String?
-  customerPhone   String?
-  deliveryAddress String?
-  deliveryFee     Decimal      @default(0) @db.Decimal(12, 2)
-  scheduledAt     DateTime?
+  channel          OrderChannel @default(DINE_IN)
+  customerName     String?
+  customerPhone    String?
+  deliveryAddress  String?
+  deliveryFee      Decimal      @default(0) @db.Decimal(12, 2)
+  scheduledAt      DateTime?
   /// Consecutivo diario por sucursal (control antifraude).
-  ticketNumber    Int?
+  ticketNumber     Int?
   /// Identificador legible para reclamos: AAAAMMDD + consecutivo de 3 dígitos.
-  ticketUid       String?
+  ticketUid        String?
   /// Nombre del usuario que tomó la orden (histórico del ticket).
-  servedByName    String?
-  status          OrderStatus  @default(OPEN)
-  subtotal        Decimal      @default(0.0000) @db.Decimal(12, 2)
-  taxTotal        Decimal      @default(0.0000) @db.Decimal(12, 2)
-  total           Decimal      @default(0.0000) @db.Decimal(12, 2)
+  servedByName     String?
+  status           OrderStatus  @default(OPEN)
+  subtotal         Decimal      @default(0.0000) @db.Decimal(12, 2)
+  taxTotal         Decimal      @default(0.0000) @db.Decimal(12, 2)
+  total            Decimal      @default(0.0000) @db.Decimal(12, 2)
   /// Snapshot del modo de impuesto al abrir la cuenta: los pedidos ya
   /// registrados no cambian si el negocio ajusta la configuración.
-  pricesIncludeTax Boolean     @default(true)
-  idempotencyKey  String?      @unique
-  createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  pricesIncludeTax Boolean      @default(true)
+  idempotencyKey   String?      @unique
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
   /// Momento del cierre; base de la ventana para registrar propina.
-  closedAt        DateTime?
+  closedAt         DateTime?
   /// Marca cuando la propina posterior al cierre quedó registrada o descartada.
-  tipRegisteredAt DateTime?
+  tipRegisteredAt  DateTime?
 
   organization   Organization?     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   branch         Branch?           @relation(fields: [branchId], references: [id], onDelete: SetNull)
@@ -2215,33 +2258,42 @@ model CashMovement {
   amount         Decimal          @db.Decimal(12, 2)
   reason         String
   userId         String?
+  financeEntryId String?          @unique
+  categoryId     String?
+  supplierId     String?
+  attachmentKey  String?
   createdAt      DateTime         @default(now())
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
-  session      CashSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
-  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  session      CashSession      @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  user         User?            @relation(fields: [userId], references: [id], onDelete: SetNull)
+  financeEntry FinanceEntry?    @relation(fields: [financeEntryId], references: [id], onDelete: SetNull)
+  category     FinanceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  supplier     Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
 
   @@index([sessionId])
   @@index([organizationId, createdAt])
+  @@index([categoryId])
+  @@index([supplierId])
 }
 
 /// Corte parcial de caja: foto del efectivo contado sin cerrar el turno.
 model CashCut {
-  id                 String   @id @default(cuid())
-  organizationId     String
-  branchId           String?
-  sessionId          String
-  userId             String?
-  countedCash        Decimal  @db.Decimal(12, 2)
-  expectedCash       Decimal  @db.Decimal(12, 2)
-  difference         Decimal  @db.Decimal(12, 2)
-  notes              String?
+  id                String   @id @default(cuid())
+  organizationId    String
+  branchId          String?
+  sessionId         String
+  userId            String?
+  countedCash       Decimal  @db.Decimal(12, 2)
+  expectedCash      Decimal  @db.Decimal(12, 2)
+  difference        Decimal  @db.Decimal(12, 2)
+  notes             String?
   /// Resumen, byUser y movimientos al momento exacto del corte.
-  snapshot           Json
+  snapshot          Json
   /// Clave de idempotencia para reintentos del cliente.
-  cutIdempotencyKey  String?  @unique
-  createdAt          DateTime @default(now())
+  cutIdempotencyKey String?  @unique
+  createdAt         DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
@@ -3144,4 +3196,653 @@ model KitchenTicketHistory {
   ticket KitchenTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
 
   @@index([ticketId, changedAt])
+}
+
+// ============================================================================
+// Intel (IA): proveedores, conversaciones, uso, acciones, jobs y documentos
+// ============================================================================
+
+enum AiMessageRole {
+  SYSTEM
+  USER
+  ASSISTANT
+  TOOL
+}
+
+enum AiActionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXECUTED
+  FAILED
+}
+
+enum AiRunStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+}
+
+enum AiDocumentStatus {
+  UPLOADED
+  PROCESSING
+  EXTRACTED
+  FAILED
+}
+
+/// Configuración de proveedor de IA por organización.
+///
+/// `apiKeyEncrypted` se guarda cifrada con el mismo patrón que las claves de
+/// Mercado Pago. Si es `null`, se usa la configuración de plataforma por env.
+model AiProviderConfig {
+  id                String   @id @default(cuid())
+  organizationId    String   @unique
+  provider          String   @default("openrouter")
+  baseUrl           String
+  apiKeyEncrypted   String?
+  model             String
+  fastModel         String?
+  visionModel       String?
+  pdfModel          String?
+  fallbackProvider  String?
+  fallbackModel     String?
+  monthlyTokenLimit Int?
+  isEnabled         Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// Conversación del copiloto. Pertenece a una organización y, opcionalmente,
+/// a un usuario y una sucursal.
+model AiConversation {
+  id             String   @id @default(cuid())
+  organizationId String
+  userId         String?
+  branchId       String?
+  title          String?
+  locale         String   @default("es-MX")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+  messages     AiMessage[]
+
+  @@index([organizationId, updatedAt])
+  @@index([userId])
+  @@index([branchId])
+}
+
+/// Mensaje de una conversación. Es la fuente de verdad del historial y de la
+/// auditoría de respuestas; el contenido no se replica en logs.
+model AiMessage {
+  id             String        @id @default(cuid())
+  conversationId String
+  role           AiMessageRole
+  content        String
+  toolName       String?
+  toolPayload    Json?
+  tokensIn       Int?
+  tokensOut      Int?
+  latencyMs      Int?
+  error          String?
+  createdAt      DateTime      @default(now())
+
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  feedback     AiFeedback[]
+
+  @@index([conversationId, createdAt])
+}
+
+/// Feedback explícito del usuario sobre una respuesta.
+model AiFeedback {
+  id        String   @id @default(cuid())
+  messageId String
+  userId    String?
+  rating    Int
+  comment   String?
+  createdAt DateTime @default(now())
+
+  message AiMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+}
+
+/// Consumo agregado por organización, día, función y modelo.
+model AiUsage {
+  id             String   @id @default(cuid())
+  organizationId String
+  day            DateTime @db.Date
+  feature        String // CHAT | DIGEST | TICKET | FORECAST
+  model          String
+  requests       Int      @default(0)
+  tokensIn       Int      @default(0)
+  tokensOut      Int      @default(0)
+  costUsd        Decimal? @db.Decimal(12, 6)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, day, feature, model])
+  @@index([organizationId, day])
+}
+
+/// Acción propuesta por la IA que requiere aprobación humana.
+model AiPendingAction {
+  id             String         @id @default(cuid())
+  organizationId String
+  conversationId String?
+  action         String
+  payload        Json
+  preview        Json?
+  status         AiActionStatus @default(PENDING)
+  requestedById  String?
+  approvedById   String?
+  approvedAt     DateTime?
+  result         Json?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, status, createdAt])
+}
+
+/// Job durable de Intel (digest, extracción, pronóstico).
+model AiRun {
+  id             String      @id @default(cuid())
+  organizationId String
+  kind           String
+  status         AiRunStatus @default(QUEUED)
+  payload        Json?
+  result         Json?
+  error          String?
+  attempts       Int         @default(0)
+  traceId        String?
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, kind, createdAt])
+  @@index([status, createdAt])
+}
+
+/// Notificación in-app (digest, alerta, ticket pendiente).
+model AiNotification {
+  id             String    @id @default(cuid())
+  organizationId String
+  branchId       String?
+  userId         String?
+  kind           String
+  title          String
+  body           String
+  data           Json?
+  readAt         DateTime?
+  emailedAt      DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, userId, readAt])
+  @@index([organizationId, createdAt])
+  @@index([branchId])
+}
+
+/// Documento subido para extracción (ticket o factura).
+model AiDocument {
+  id             String           @id @default(cuid())
+  organizationId String
+  purchaseId     String?
+  financeEntryId String?
+  documentType   String?
+  r2Key          String
+  mimeType       String
+  pages          Int              @default(1)
+  status         AiDocumentStatus @default(UPLOADED)
+  extractedJson  Json?
+  model          String?
+  tokensIn       Int?
+  tokensOut      Int?
+  confidence     Decimal?         @db.Decimal(5, 4)
+  error          String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  financeEntry FinanceEntry? @relation(fields: [financeEntryId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([purchaseId])
+  @@index([financeEntryId])
+}
+
+// ============================================================================
+// Compras y tickets
+// ============================================================================
+
+enum PurchaseStatus {
+  PROCESSING
+  NEEDS_REVIEW
+  APPROVED
+  REJECTED
+  FAILED
+}
+
+model Supplier {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  rfc            String?
+  aliases        String[] @default([])
+  defaultTaxRate Decimal? @db.Decimal(5, 4)
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  products       SupplierProduct[]
+  purchases      Purchase[]
+  financeEntries FinanceEntry[]
+  cashMovements  CashMovement[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model SupplierProduct {
+  id                String    @id @default(cuid())
+  supplierId        String
+  rawName           String
+  normalizedName    String
+  ingredientId      String?
+  /// Cuánto del ingrediente aporta una unidad de este producto (1 caja = 12 L).
+  quantity          Decimal   @db.Decimal(12, 4)
+  unit              UnitCode
+  lastUnitCostGross Decimal?  @db.Decimal(12, 6)
+  timesSeen         Int       @default(0)
+  lastSeenAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  supplier   Supplier    @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  ingredient Ingredient? @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+
+  @@unique([supplierId, normalizedName])
+  @@index([ingredientId])
+}
+
+model Purchase {
+  id             String         @id @default(cuid())
+  organizationId String
+  branchId       String?
+  supplierId     String?
+  folio          String?
+  purchasedAt    DateTime       @default(now())
+  total          Decimal        @default(0) @db.Decimal(12, 2)
+  status         PurchaseStatus @default(PROCESSING)
+  documentKey    String?
+  documentMime   String?
+  extractedJson  Json?
+  confidence     Decimal?       @db.Decimal(5, 4)
+  dedupeKey      String?        @unique
+  createdBy      String?
+  approvedBy     String?
+  approvedAt     DateTime?
+  notes          String?
+  financeEntryId String?        @unique
+  subtotal       Decimal?       @db.Decimal(12, 2)
+  tax            Decimal?       @db.Decimal(12, 2)
+  invoiceUuid    String?
+  paymentStatus  String?
+  dueDate        DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?        @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  supplier     Supplier?      @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  items        PurchaseItem[]
+  financeEntry FinanceEntry?  @relation(fields: [financeEntryId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status, purchasedAt])
+  @@index([branchId, purchasedAt])
+  @@index([supplierId, purchasedAt])
+}
+
+model PurchaseItem {
+  id             String   @id @default(cuid())
+  purchaseId     String
+  rawDescription String
+  ingredientId   String?
+  quantity       Decimal  @db.Decimal(12, 4)
+  unit           UnitCode
+  /// Costo por unidad capturada; la aprobación lo convierte a la unidad del ingrediente.
+  unitCostGross  Decimal  @db.Decimal(12, 6)
+  lineTotalGross Decimal  @db.Decimal(12, 2)
+  confidence     Decimal? @db.Decimal(5, 4)
+  mappingSource  String?
+  taxRate        Decimal? @db.Decimal(5, 4)
+  taxAmount      Decimal? @db.Decimal(12, 2)
+
+  purchase   Purchase    @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  ingredient Ingredient? @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+
+  @@index([purchaseId])
+  @@index([ingredientId])
+}
+
+// ============================================================================
+// Catálogo con IA y sugerencias
+// ============================================================================
+
+enum AiProposalStatus {
+  PROPOSED
+  APPLIED
+  DISMISSED
+}
+
+/// Propuesta editable de la IA para un artículo del catálogo.
+///
+/// Nunca se escribe en `Item` automáticamente: la persona elige qué campos
+/// aplicar. `hash` cachea la propuesta por artículo + campos para no volver a
+/// gastar tokens en la misma entrada.
+model AiCatalogProposal {
+  id             String           @id @default(cuid())
+  organizationId String
+  itemId         String
+  hash           String
+  fields         Json
+  status         AiProposalStatus @default(PROPOSED)
+  model          String?
+  tokensIn       Int?
+  tokensOut      Int?
+  createdBy      String?
+  appliedAt      DateTime?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  item         Item         @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([itemId, hash])
+  @@index([organizationId, status, createdAt])
+}
+
+/// Feedback de pronósticos y sugerencias de compra (aceptada o ajustada).
+model AiSuggestionEvent {
+  id             String   @id @default(cuid())
+  organizationId String
+  kind           String
+  payload        Json?
+  accepted       Boolean
+  adjustments    Json?
+  createdBy      String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, kind, createdAt])
+}
+
+enum AiAnomalyReviewStatus {
+  ACKNOWLEDGED
+  DISMISSED
+}
+
+/// Reconocimiento o descarte de una anomalía por una persona.
+model AiAnomalyReview {
+  id             String                @id @default(cuid())
+  organizationId String
+  findingKey     String
+  status         AiAnomalyReviewStatus
+  userId         String?
+  note           String?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, findingKey])
+  @@index([organizationId, status])
+}
+
+// ============================================================================
+// Finanzas (v1)
+// ============================================================================
+
+enum FinanceAccountType {
+  CASH
+  BANK
+  CARD
+  WALLET
+}
+
+enum FinanceCategoryGroup {
+  REVENUE
+  COGS
+  PAYROLL
+  OPEX
+  OCCUPANCY
+  TAX
+  FINANCING
+  CAPEX
+  OTHER
+}
+
+enum FinanceCostBehavior {
+  FIXED
+  VARIABLE
+  MIXED
+}
+
+enum FinanceEntryKind {
+  EXPENSE
+  OTHER_INCOME
+}
+
+enum FinanceEntryDirection {
+  IN
+  OUT
+}
+
+enum FinanceEntryStatus {
+  DRAFT
+  CONFIRMED
+  PAID
+  VOID
+}
+
+enum FinanceEntrySource {
+  MANUAL
+  AI_RECEIPT
+  CASH
+  PURCHASE
+  RECURRING
+  IMPORT
+}
+
+enum FinancePaymentMethod {
+  CASH
+  CARD
+  TRANSFER
+  OTHER
+}
+
+/// Cuenta de dinero del negocio: caja, banco, tarjeta o monedero.
+model FinanceAccount {
+  id             String             @id @default(cuid())
+  organizationId String
+  branchId       String?
+  name           String
+  type           FinanceAccountType
+  currency       String             @default("MXN")
+  openingBalance Decimal            @default(0) @db.Decimal(12, 2)
+  isActive       Boolean            @default(true)
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  entries      FinanceEntry[]
+  payments     FinancePayment[]
+  transfersOut FinanceTransfer[] @relation("FinanceTransferFrom")
+  transfersIn  FinanceTransfer[] @relation("FinanceTransferTo")
+
+  @@unique([organizationId, name])
+  @@index([organizationId, branchId, type])
+}
+
+/// Categoría de gasto/ingreso y su lugar en el estado de resultados.
+model FinanceCategory {
+  id             String               @id @default(cuid())
+  organizationId String
+  name           String
+  group          FinanceCategoryGroup
+  costBehavior   FinanceCostBehavior  @default(VARIABLE)
+  isDeductible   Boolean              @default(true)
+  defaultTaxRate Decimal?             @db.Decimal(5, 4)
+  isActive       Boolean              @default(true)
+  sortOrder      Int                  @default(0)
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  entries       FinanceEntry[]
+  cashMovements CashMovement[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, group, isActive])
+}
+
+/// Gasto u otro ingreso. No guarda ventas: esas viven en Order/Payment.
+model FinanceEntry {
+  id             String                @id @default(cuid())
+  organizationId String
+  branchId       String?
+  kind           FinanceEntryKind
+  direction      FinanceEntryDirection
+  status         FinanceEntryStatus    @default(DRAFT)
+  issueDate      DateTime              @db.Date
+  dueDate        DateTime?             @db.Date
+  paidAt         DateTime?
+  currency       String                @default("MXN")
+  subtotal       Decimal               @default(0) @db.Decimal(12, 2)
+  tax            Decimal               @default(0) @db.Decimal(12, 2)
+  total          Decimal               @default(0) @db.Decimal(12, 2)
+  categoryId     String?
+  accountId      String?
+  supplierId     String?
+  customerName   String?
+  description    String
+  reference      String?
+  source         FinanceEntrySource    @default(MANUAL)
+  sourceId       String?
+  documentKey    String?
+  documentMime   String?
+  cfdiUuid       String?
+  rfc            String?
+  notes          String?
+  createdById    String?
+  approvedById   String?
+  approvedAt     DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?          @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  category     FinanceCategory? @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  account      FinanceAccount?  @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  supplier     Supplier?        @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+  createdBy    User?            @relation("FinanceEntryCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  approvedBy   User?            @relation("FinanceEntryApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+
+  lines        FinanceEntryLine[]
+  payments     FinancePayment[]
+  cashMovement CashMovement?
+  purchase     Purchase?
+  aiDocuments  AiDocument[]
+
+  @@index([organizationId, issueDate, kind, status])
+  @@index([organizationId, branchId, issueDate])
+  @@index([accountId, issueDate])
+  @@index([categoryId, issueDate])
+  @@index([supplierId, issueDate])
+}
+
+model FinanceEntryLine {
+  id           String    @id @default(cuid())
+  entryId      String
+  description  String
+  quantity     Decimal   @default(1) @db.Decimal(12, 4)
+  unit         UnitCode?
+  unitPrice    Decimal   @default(0) @db.Decimal(12, 6)
+  subtotal     Decimal   @default(0) @db.Decimal(12, 2)
+  taxRate      Decimal?  @db.Decimal(5, 4)
+  tax          Decimal   @default(0) @db.Decimal(12, 2)
+  total        Decimal   @default(0) @db.Decimal(12, 2)
+  ingredientId String?
+  itemId       String?
+  createdAt    DateTime  @default(now())
+
+  entry      FinanceEntry @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  ingredient Ingredient?  @relation(fields: [ingredientId], references: [id], onDelete: SetNull)
+  item       Item?        @relation(fields: [itemId], references: [id], onDelete: SetNull)
+
+  @@index([entryId])
+  @@index([ingredientId])
+  @@index([itemId])
+}
+
+/// Pago total o parcial de un gasto/ingreso.
+model FinancePayment {
+  id          String               @id @default(cuid())
+  entryId     String
+  accountId   String
+  amount      Decimal              @db.Decimal(12, 2)
+  paidAt      DateTime
+  method      FinancePaymentMethod @default(CASH)
+  reference   String?
+  createdById String?
+  createdAt   DateTime             @default(now())
+
+  entry     FinanceEntry   @relation(fields: [entryId], references: [id], onDelete: Cascade)
+  account   FinanceAccount @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  createdBy User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([entryId])
+  @@index([accountId, paidAt])
+}
+
+/// Traspaso entre cuentas. No afecta utilidad.
+model FinanceTransfer {
+  id             String   @id @default(cuid())
+  organizationId String
+  branchId       String?
+  fromAccountId  String
+  toAccountId    String
+  amount         Decimal  @db.Decimal(12, 2)
+  fee            Decimal  @default(0) @db.Decimal(12, 2)
+  reference      String?
+  occurredAt     DateTime @default(now())
+  createdById    String?
+  createdAt      DateTime @default(now())
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  branch       Branch?        @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  fromAccount  FinanceAccount @relation("FinanceTransferFrom", fields: [fromAccountId], references: [id], onDelete: Restrict)
+  toAccount    FinanceAccount @relation("FinanceTransferTo", fields: [toAccountId], references: [id], onDelete: Restrict)
+  createdBy    User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, occurredAt])
+  @@index([fromAccountId])
+  @@index([toAccountId])
 }

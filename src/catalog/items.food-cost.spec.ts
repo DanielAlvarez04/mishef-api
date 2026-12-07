@@ -6,6 +6,9 @@ import { ItemsService } from './items.service';
 function build() {
   const prisma = {
     item: { findMany: jest.fn() },
+    organization: {
+      findUnique: jest.fn().mockResolvedValue({ pricesIncludeTax: true }),
+    },
   };
 
   const quantities = {} as unknown as IngredientQuantitiesService;
@@ -36,6 +39,7 @@ describe('ItemsService — food cost', () => {
         recipes: [
           {
             variantId: null,
+            isActive: true,
             ingredients: [
               {
                 quantity: 18,
@@ -105,6 +109,7 @@ describe('ItemsService — food cost', () => {
         recipes: [
           {
             variantId: null,
+            isActive: true,
             ingredients: [
               {
                 quantity: 60,
@@ -138,6 +143,7 @@ describe('ItemsService — food cost', () => {
         recipes: [
           {
             variantId: null,
+            isActive: true,
             ingredients: [
               {
                 quantity: 5,
