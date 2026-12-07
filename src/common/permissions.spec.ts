@@ -48,4 +48,35 @@ describe('matriz de permisos', () => {
   it('sin roles no hay permisos', () => {
     expect(permissionsForRoles([])).toEqual([]);
   });
+
+  it('finanzas: el cajero opera caja pero no ve P&L ni IVA', () => {
+    expect(rolesHavePermission([Role.CASHIER], 'finance:manage')).toBe(true);
+    expect(rolesHavePermission([Role.CASHIER], 'finance:receipts')).toBe(true);
+    expect(rolesHavePermission([Role.CASHIER], 'finance:read')).toBe(true);
+    expect(rolesHavePermission([Role.CASHIER], 'finance:reports')).toBe(false);
+  });
+
+  it('finanzas: el perfil de contador solo lee reportes', () => {
+    expect(
+      rolesHavePermission([Role.INVENTORY_MANAGER], 'finance:read'),
+    ).toBe(true);
+    expect(
+      rolesHavePermission([Role.INVENTORY_MANAGER], 'finance:reports'),
+    ).toBe(true);
+    expect(
+      rolesHavePermission([Role.INVENTORY_MANAGER], 'finance:manage'),
+    ).toBe(false);
+    expect(
+      rolesHavePermission([Role.INVENTORY_MANAGER], 'finance:approve'),
+    ).toBe(false);
+  });
+
+  it('finanzas: el supervisor ve reportes y aprueba', () => {
+    expect(rolesHavePermission([Role.SUPERVISOR], 'finance:reports')).toBe(
+      true,
+    );
+    expect(rolesHavePermission([Role.SUPERVISOR], 'finance:approve')).toBe(
+      true,
+    );
+  });
 });

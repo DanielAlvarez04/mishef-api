@@ -21,6 +21,8 @@
     "storage:recount": "node scripts/storage-recount.mjs",
     "plans:seed": "node scripts/seed-plans.mjs",
     "finance:demo": "node scripts/seed-finance-demo.mjs",
+    "finance:validate": "ts-node --transpile-only scripts/validate-finance.ts",
+    "finance:e2e": "ts-node --transpile-only scripts/e2e-finance.ts",
     "mp:check": "node scripts/check-mercadopago.mjs",
     "images:optimize": "ts-node --transpile-only scripts/optimize-existing-images.ts",
     "images:seed": "ts-node --transpile-only scripts/upload-food-images.ts",

@@ -35,6 +35,13 @@ export const PERMISSIONS = {
   'finance:approve': ['ADMIN', 'SUPERVISOR'],
   'finance:receipts': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
   'finance:config': ['ADMIN'],
+  /**
+   * Estado de resultados y reportes fiscales (P&L, IVA y gasto por
+   * proveedor). Caja no lo necesita: el cajero ve movimientos y caja, pero no
+   * utilidad ni margen. ADMIN y SUPERVISOR lo ven; INVENTORY_MANAGER actúa
+   * como perfil de contador en solo lectura.
+   */
+  'finance:reports': ['ADMIN', 'SUPERVISOR', 'INVENTORY_MANAGER'],
   'reports:read': ['ADMIN', 'CASHIER'],
   'reports:read:operations': [
     'ADMIN',

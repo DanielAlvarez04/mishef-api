@@ -253,7 +253,7 @@ export class FinanceController {
   }
 
   @ApiOperation({ summary: 'Estado de resultados' })
-  @RequirePermissions('finance:read')
+  @RequirePermissions('finance:reports')
   @Get('reports/pnl')
   pnl(
     @CurrentUser() user: JwtUser,
@@ -285,7 +285,7 @@ export class FinanceController {
   }
 
   @ApiOperation({ summary: 'Resumen de IVA' })
-  @RequirePermissions('finance:read')
+  @RequirePermissions('finance:reports')
   @Get('reports/iva')
   iva(
     @CurrentUser() user: JwtUser,
@@ -301,7 +301,7 @@ export class FinanceController {
   }
 
   @ApiOperation({ summary: 'Gasto por proveedor' })
-  @RequirePermissions('finance:read')
+  @RequirePermissions('finance:reports')
   @Get('reports/suppliers')
   suppliers(
     @CurrentUser() user: JwtUser,
