@@ -34,6 +34,7 @@ export const PERMISSIONS = {
   'finance:manage': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
   'finance:approve': ['ADMIN', 'SUPERVISOR'],
   'finance:receipts': ['ADMIN', 'SUPERVISOR', 'CASHIER'],
+  'finance:config': ['ADMIN'],
   'reports:read': ['ADMIN', 'CASHIER'],
   'reports:read:operations': [
     'ADMIN',

@@ -27,6 +27,7 @@ import {
   ListFinanceEntriesQueryDto,
   PresignFinanceReceiptDto,
   UpdateFinanceAccountDto,
+  UpdateFinanceAiConfigDto,
   UpdateFinanceCategoryDto,
   UpdateFinanceEntryDto,
 } from './dto/finance.dto';
@@ -118,6 +119,28 @@ export class FinanceController {
     return this.finance.updateCategory(
       { organizationId: organizationId(user), branchId },
       id,
+      dto,
+    );
+  }
+
+  @ApiOperation({ summary: 'Configuración de IA de tickets' })
+  @RequirePermissions('finance:config')
+  @Get('ai-config')
+  aiConfig(@CurrentUser() user: JwtUser) {
+    return this.finance.getAiConfig(organizationId(user));
+  }
+
+  @ApiOperation({ summary: 'Guardar configuración de IA de tickets' })
+  @RequirePermissions('finance:config')
+  @Patch('ai-config')
+  updateAiConfig(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: UpdateFinanceAiConfigDto,
+  ) {
+    return this.finance.updateAiConfig(
+      { organizationId: organizationId(user), branchId },
+      user.sub,
       dto,
     );
   }

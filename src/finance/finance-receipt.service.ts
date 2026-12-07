@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { AiDocumentStatus, FinanceEntryKind, Prisma } from '@prisma/client';
-import { createDecipheriv, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { z } from 'zod';
 
@@ -27,6 +27,7 @@ import {
   CreateFinanceReceiptDto,
   PresignFinanceReceiptDto,
 } from './dto/finance.dto';
+import { AiSecretCipher } from './ai-secret-cipher';
 import { FinanceService } from './finance.service';
 
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -101,6 +102,7 @@ export class FinanceReceiptService {
     private readonly storage: StorageService,
     private readonly client: OpenAiCompatibleClient,
     private readonly finance: FinanceService,
+    private readonly cipher: AiSecretCipher,
   ) {}
 
   async presignForOrganization(
@@ -404,12 +406,13 @@ export class FinanceReceiptService {
     if (config?.isEnabled && config.baseUrl && config.model) {
       const apiKey =
         (config.apiKeyEncrypted
-          ? this.decryptKey(config.apiKeyEncrypted)
+          ? this.cipher.decrypt(config.apiKeyEncrypted)
           : null) ?? envTarget?.apiKey;
 
       if (apiKey) {
         const model = isPdf
-          ? process.env.INTEL_PDF_MODEL?.trim() ||
+          ? config.pdfModel ||
+            process.env.INTEL_PDF_MODEL?.trim() ||
             config.visionModel ||
             config.model
           : config.visionModel || config.model;
@@ -429,44 +432,6 @@ export class FinanceReceiptService {
       apiKey: envTarget.apiKey,
       model,
     };
-  }
-
-  /**
-   * Descifra la clave BYOK de la organización.
-   *
-   * Formato `v1:{iv}:{tag}:{ciphertext}` (AES-256-GCM). La clave vive en
-   * `AI_TOKEN_ENCRYPTION_KEY`; si no existe, se reutiliza la de Mercado Pago
-   * para no duplicar secretos en despliegues existentes. Si no se puede
-   * descifrar, se cae a la clave de plataforma.
-   */
-  private decryptKey(payload: string): string | null {
-    const raw =
-      process.env.AI_TOKEN_ENCRYPTION_KEY ??
-      process.env.MP_TOKEN_ENCRYPTION_KEY;
-
-    if (!raw) return null;
-
-    const key = Buffer.from(raw, 'base64');
-    if (key.length !== 32) return null;
-
-    const [version, ivB64, tagB64, ciphertextB64] = payload.split(':');
-    if (version !== 'v1' || !ivB64 || !tagB64 || !ciphertextB64) return null;
-
-    try {
-      const decipher = createDecipheriv(
-        'aes-256-gcm',
-        key,
-        Buffer.from(ivB64, 'base64'),
-      );
-      decipher.setAuthTag(Buffer.from(tagB64, 'base64'));
-
-      return Buffer.concat([
-        decipher.update(Buffer.from(ciphertextB64, 'base64')),
-        decipher.final(),
-      ]).toString('utf8');
-    } catch {
-      return null;
-    }
   }
 
   private async assertQuota(organizationId: string) {

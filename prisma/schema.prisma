@@ -2444,6 +2444,7 @@ model AiProviderConfig {
   model             String
   fastModel         String?
   visionModel       String?
+  pdfModel          String?
   fallbackProvider  String?
   fallbackModel     String?
   monthlyTokenLimit Int?
