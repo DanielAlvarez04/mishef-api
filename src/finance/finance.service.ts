@@ -17,6 +17,7 @@ import {
 } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
+import { readIntelSettings } from '../intel/intel.config';
 import { AiSecretCipher } from './ai-secret-cipher';
 import { computeFinanceEntryAmounts } from './finance-calculations';
 import {
@@ -114,7 +115,26 @@ export class FinanceService {
       where: { organizationId },
     });
 
-    if (!config) return null;
+    if (!config) {
+      // Sin configuración propia se muestra la de plataforma para que la UI
+      // no llegue vacía y el usuario sepa qué modelos están activos.
+      const env = readIntelSettings();
+      const target = env.targets[0];
+
+      if (!target) return null;
+
+      return {
+        provider: target.provider,
+        baseUrl: target.baseUrl,
+        model: target.model,
+        visionModel:
+          process.env.INTEL_VISION_MODEL?.trim() || target.model,
+        pdfModel: process.env.INTEL_PDF_MODEL?.trim() || null,
+        monthlyTokenLimit: env.monthlyTokenLimit,
+        isEnabled: true,
+        hasKey: false,
+      };
+    }
 
     return {
       provider: config.provider,
