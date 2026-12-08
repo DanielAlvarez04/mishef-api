@@ -12,6 +12,7 @@ import {
   InventoryMovementType,
   Prisma,
   PurchaseStatus,
+  UnitCode,
 } from '@prisma/client';
 
 import { QuantityConverter } from '../common/quantity-converter.service';
@@ -27,6 +28,7 @@ import {
   type ImageContentType,
 } from '../uploads/r2';
 import {
+  ApprovePurchaseDto,
   CreateManualPurchaseDto,
   CreatePurchaseIngredientDto,
   CreateTicketDto,
@@ -50,6 +52,30 @@ const CLOSED = new Set<PurchaseStatus>([
   PurchaseStatus.APPROVED,
   PurchaseStatus.REJECTED,
 ]);
+
+interface PreparedPurchaseItem {
+  rawDescription: string;
+  ingredientId: string | null;
+  quantity: Prisma.Decimal;
+  unit: UnitCode;
+  sourceQuantity: Prisma.Decimal;
+  sourceUnit: UnitCode;
+  aliasQuantity: Prisma.Decimal;
+  aliasUnit: UnitCode;
+  unitCostGross: Prisma.Decimal;
+  lineTotalGross: Prisma.Decimal;
+  confidence: Prisma.Decimal | null;
+  mappingSource: string;
+  taxRate: Prisma.Decimal | null;
+  taxAmount: Prisma.Decimal | null;
+}
+
+interface PurchaseReview {
+  data: Prisma.PurchaseUpdateInput;
+  preparedItems: PreparedPurchaseItem[] | null;
+  hasData: boolean;
+  hasItems: boolean;
+}
 
 function metaObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -474,7 +500,7 @@ export class PurchasesService implements OnModuleInit, OnModuleDestroy {
   private async prepareItems(
     organizationId: string,
     items: ReviewPurchaseDto['items'],
-  ) {
+  ): Promise<PreparedPurchaseItem[]> {
     const list = items ?? [];
     const ingredientIds = [
       ...new Set(
@@ -580,18 +606,21 @@ export class PurchasesService implements OnModuleInit, OnModuleDestroy {
     return prepared;
   }
 
-  async updateDraft(
+  /**
+   * Normaliza la revisión de una compra y calcula solo los campos que cambian.
+   * Lo usan tanto el guardado de borrador como la aprobación transaccional.
+   */
+  private async resolveReview(
     organizationId: string,
-    userId: string,
-    id: string,
+    current: {
+      supplierId: string | null;
+      folio: string | null;
+      purchasedAt: Date;
+      total: Prisma.Decimal;
+      notes: string | null;
+    },
     dto: ReviewPurchaseDto,
-  ) {
-    const current = await this.get(organizationId, id);
-
-    if (CLOSED.has(current.status)) {
-      throw new ConflictException('La compra ya está cerrada');
-    }
-
+  ): Promise<PurchaseReview> {
     if (dto.supplierId) {
       await this.assertSupplier(organizationId, dto.supplierId);
     }
@@ -653,8 +682,28 @@ export class PurchasesService implements OnModuleInit, OnModuleDestroy {
       if (notes !== current.notes) data.notes = notes;
     }
 
-    const hasItems = Boolean(dto.items && dto.items.length > 0);
-    const hasData = Object.keys(data).length > 0;
+    return {
+      data,
+      preparedItems,
+      hasData: Object.keys(data).length > 0,
+      hasItems: Boolean(preparedItems),
+    };
+  }
+
+  async updateDraft(
+    organizationId: string,
+    userId: string,
+    id: string,
+    dto: ReviewPurchaseDto,
+  ) {
+    const current = await this.get(organizationId, id);
+
+    if (CLOSED.has(current.status)) {
+      throw new ConflictException('La compra ya está cerrada');
+    }
+
+    const { data, preparedItems, hasData, hasItems } =
+      await this.resolveReview(organizationId, current, dto);
 
     if (!hasData && !hasItems) {
       return current;
@@ -736,15 +785,102 @@ export class PurchasesService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
-  async approve(organizationId: string, userId: string, id: string) {
-    const purchase = await this.get(organizationId, id);
+  async approve(
+    organizationId: string,
+    userId: string,
+    id: string,
+    dto: ApprovePurchaseDto = {},
+  ) {
+    const current = await this.get(organizationId, id);
 
-    if (purchase.status === PurchaseStatus.APPROVED) {
-      return purchase;
+    if (current.status === PurchaseStatus.APPROVED) {
+      return current;
     }
 
-    if (purchase.status !== PurchaseStatus.NEEDS_REVIEW) {
+    if (current.status !== PurchaseStatus.NEEDS_REVIEW) {
       throw new ConflictException('El ticket aún no está listo para aprobar');
+    }
+
+    // La revisión y la aprobación comparten transacción: si algo falla no se
+    // guarda el mapeo ni se mueve el inventario.
+    const review = await this.resolveReview(organizationId, current, dto);
+
+    await this.prisma.$transaction((tx) =>
+      this.applyApproval(tx, organizationId, userId, current, dto, review),
+    );
+
+    return this.get(organizationId, current.id);
+  }
+
+  private async applyApproval(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    userId: string,
+    current: {
+      id: string;
+      supplierId: string | null;
+      folio: string | null;
+      extractedJson: unknown;
+    },
+    dto: ReviewPurchaseDto,
+    review: PurchaseReview,
+  ) {
+    if (review.hasData) {
+      await tx.purchase.update({
+        where: { id: current.id },
+        data: { ...review.data, status: PurchaseStatus.NEEDS_REVIEW },
+      });
+    }
+
+    if (review.preparedItems) {
+      await tx.purchaseItem.deleteMany({ where: { purchaseId: current.id } });
+
+      for (const item of review.preparedItems) {
+        await tx.purchaseItem.create({
+          data: { purchaseId: current.id, ...item },
+        });
+      }
+    }
+
+    if (review.hasData || review.hasItems) {
+      await this.syncDuplicateState(tx, organizationId, {
+        id: current.id,
+        supplierId:
+          dto.supplierId !== undefined
+            ? dto.supplierId || null
+            : current.supplierId,
+        folio:
+          dto.folio !== undefined ? dto.folio?.trim() || null : current.folio,
+        extractedJson: current.extractedJson,
+      });
+
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          userId,
+          action: 'PURCHASE_REVIEWED',
+          entity: 'Purchase',
+          entityId: current.id,
+          newValues: {
+            ...(review.preparedItems
+              ? { items: review.preparedItems.length }
+              : {}),
+            ...(dto.total !== undefined ? { total: dto.total } : {}),
+            ...(dto.supplierId !== undefined
+              ? { supplierId: dto.supplierId || null }
+              : {}),
+          },
+        },
+      });
+    }
+
+    const purchase = await tx.purchase.findFirst({
+      where: { id: current.id, organizationId },
+      include: { items: true },
+    });
+
+    if (!purchase) {
+      throw new NotFoundException('Compra no encontrada');
     }
 
     if (purchase.items.length === 0) {
@@ -827,150 +963,146 @@ export class PurchasesService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      for (const row of prepared) {
-        const cost = row.unitCostBase.greaterThan(0)
-          ? { unitCost: row.unitCostBase }
-          : {};
-        let stockAfter: Prisma.Decimal;
+    for (const row of prepared) {
+      const cost = row.unitCostBase.greaterThan(0)
+        ? { unitCost: row.unitCostBase }
+        : {};
+      let stockAfter: Prisma.Decimal;
 
-        if (purchase.branchId) {
-          const branchStock = await tx.branchStock.upsert({
-            where: {
-              branchId_ingredientId: {
-                branchId: purchase.branchId,
-                ingredientId: row.ingredient.id,
-              },
-            },
-            create: {
+      if (purchase.branchId) {
+        const branchStock = await tx.branchStock.upsert({
+          where: {
+            branchId_ingredientId: {
               branchId: purchase.branchId,
               ingredientId: row.ingredient.id,
-              quantity: row.quantityBase,
             },
-            update: { quantity: { increment: row.quantityBase } },
-          });
-
-          stockAfter = branchStock.quantity;
-
-          await tx.ingredient.update({
-            where: { id: row.ingredient.id },
-            data: {
-              currentStock: { increment: row.quantityBase },
-              ...cost,
-            },
-          });
-        } else {
-          const updated = await tx.ingredient.update({
-            where: { id: row.ingredient.id },
-            data: {
-              currentStock: { increment: row.quantityBase },
-              ...cost,
-            },
-          });
-
-          stockAfter = updated.currentStock;
-        }
-
-        await tx.inventoryMovement.create({
-          data: {
-            organizationId,
+          },
+          create: {
             branchId: purchase.branchId,
             ingredientId: row.ingredient.id,
-            ingredientName: row.ingredient.name,
-            displayUnit: row.ingredient.displayUnit as never,
-            userId,
-            type: InventoryMovementType.PURCHASE,
             quantity: row.quantityBase,
-            stockAfter,
-            unitCost: row.unitCostBase,
-            reason: `Compra ${purchase.folio ?? purchase.id}`,
-            referenceId: purchase.id,
-            referenceType: 'PURCHASE',
-            dedupeKey: `${purchase.id}:${row.item.id}`,
+          },
+          update: { quantity: { increment: row.quantityBase } },
+        });
+
+        stockAfter = branchStock.quantity;
+
+        await tx.ingredient.update({
+          where: { id: row.ingredient.id },
+          data: {
+            currentStock: { increment: row.quantityBase },
+            ...cost,
+          },
+        });
+      } else {
+        const updated = await tx.ingredient.update({
+          where: { id: row.ingredient.id },
+          data: {
+            currentStock: { increment: row.quantityBase },
+            ...cost,
+          },
+        });
+
+        stockAfter = updated.currentStock;
+      }
+
+      await tx.inventoryMovement.create({
+        data: {
+          organizationId,
+          branchId: purchase.branchId,
+          ingredientId: row.ingredient.id,
+          ingredientName: row.ingredient.name,
+          displayUnit: row.ingredient.displayUnit as never,
+          userId,
+          type: InventoryMovementType.PURCHASE,
+          quantity: row.quantityBase,
+          stockAfter,
+          unitCost: row.unitCostBase,
+          reason: `Compra ${purchase.folio ?? purchase.id}`,
+          referenceId: purchase.id,
+          referenceType: 'PURCHASE',
+          dedupeKey: `${purchase.id}:${row.item.id}`,
+        },
+      });
+    }
+
+    if (purchase.supplierId) {
+      for (const row of prepared) {
+        // Las compras viejas no tienen el factor separado; no las usamos
+        // para aprender un alias con una cantidad incorrecta.
+        if (
+          !row.item.aliasQuantity ||
+          !row.item.aliasUnit ||
+          !row.item.sourceQuantity
+        ) {
+          continue;
+        }
+
+        const normalizedName = normalizeName(row.item.rawDescription);
+
+        if (!normalizedName) continue;
+
+        const aliasQuantity = row.item.aliasQuantity ?? row.item.quantity;
+        const aliasUnit = row.item.aliasUnit ?? row.item.unit;
+        const sourceQuantity =
+          row.item.sourceQuantity ?? row.item.quantity;
+        const ticketUnitCost = sourceQuantity.gt(0)
+          ? row.item.lineTotalGross.div(sourceQuantity)
+          : row.item.unitCostGross;
+
+        await tx.supplierProduct.upsert({
+          where: {
+            supplierId_normalizedName: {
+              supplierId: purchase.supplierId,
+              normalizedName,
+            },
+          },
+          create: {
+            supplierId: purchase.supplierId,
+            rawName: row.item.rawDescription,
+            normalizedName,
+            ingredientId: row.ingredient.id,
+            quantity: aliasQuantity,
+            unit: aliasUnit,
+            lastUnitCostGross: ticketUnitCost,
+            timesSeen: 1,
+            lastSeenAt: new Date(),
+          },
+          update: {
+            rawName: row.item.rawDescription,
+            ingredientId: row.ingredient.id,
+            quantity: aliasQuantity,
+            unit: aliasUnit,
+            lastUnitCostGross: ticketUnitCost,
+            timesSeen: { increment: 1 },
+            lastSeenAt: new Date(),
           },
         });
       }
+    }
 
-      if (purchase.supplierId) {
-        for (const row of prepared) {
-          // Las compras viejas no tienen el factor separado; no las usamos
-          // para aprender un alias con una cantidad incorrecta.
-          if (
-            !row.item.aliasQuantity ||
-            !row.item.aliasUnit ||
-            !row.item.sourceQuantity
-          ) {
-            continue;
-          }
-
-          const normalizedName = normalizeName(row.item.rawDescription);
-
-          if (!normalizedName) continue;
-
-          const aliasQuantity = row.item.aliasQuantity ?? row.item.quantity;
-          const aliasUnit = row.item.aliasUnit ?? row.item.unit;
-          const sourceQuantity =
-            row.item.sourceQuantity ?? row.item.quantity;
-          const ticketUnitCost = sourceQuantity.gt(0)
-            ? row.item.lineTotalGross.div(sourceQuantity)
-            : row.item.unitCostGross;
-
-          await tx.supplierProduct.upsert({
-            where: {
-              supplierId_normalizedName: {
-                supplierId: purchase.supplierId,
-                normalizedName,
-              },
-            },
-            create: {
-              supplierId: purchase.supplierId,
-              rawName: row.item.rawDescription,
-              normalizedName,
-              ingredientId: row.ingredient.id,
-              quantity: aliasQuantity,
-              unit: aliasUnit,
-              lastUnitCostGross: ticketUnitCost,
-              timesSeen: 1,
-              lastSeenAt: new Date(),
-            },
-            update: {
-              rawName: row.item.rawDescription,
-              ingredientId: row.ingredient.id,
-              quantity: aliasQuantity,
-              unit: aliasUnit,
-              lastUnitCostGross: ticketUnitCost,
-              timesSeen: { increment: 1 },
-              lastSeenAt: new Date(),
-            },
-          });
-        }
-      }
-
-      await tx.purchase.update({
-        where: { id: purchase.id },
-        data: {
-          status: PurchaseStatus.APPROVED,
-          approvedBy: userId,
-          approvedAt: new Date(),
-        },
-      });
-
-      await tx.auditLog.create({
-        data: {
-          organizationId,
-          userId,
-          action: 'PURCHASE_APPROVED',
-          entity: 'Purchase',
-          entityId: purchase.id,
-          newValues: {
-            items: prepared.length,
-            total: Number(purchase.total),
-          },
-        },
-      });
+    await tx.purchase.update({
+      where: { id: purchase.id },
+      data: {
+        status: PurchaseStatus.APPROVED,
+        approvedBy: userId,
+        approvedAt: new Date(),
+      },
     });
 
-    return this.get(organizationId, purchase.id);
+    await tx.auditLog.create({
+      data: {
+        organizationId,
+        userId,
+        action: 'PURCHASE_APPROVED',
+        entity: 'Purchase',
+        entityId: purchase.id,
+        newValues: {
+          items: prepared.length,
+          total: Number(purchase.total),
+        },
+      },
+    });
   }
 
   async reject(

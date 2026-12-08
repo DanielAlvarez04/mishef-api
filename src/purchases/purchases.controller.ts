@@ -19,6 +19,7 @@ import { CurrentBranch } from '../common/decorators/current-branch.decorator';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
 import {
+  ApprovePurchaseDto,
   CreateManualPurchaseDto,
   CreatePurchaseIngredientDto,
   CreateTicketDto,
@@ -157,8 +158,17 @@ export class PurchasesController {
   @ApiOperation({ summary: 'Aprobar un ticket y crear movimientos de compra' })
   @RequirePermissions('purchases:review')
   @Post(':id/approve')
-  approve(@CurrentUser() user: JwtUser, @Param('id') id: string) {
-    return this.purchases.approve(organizationId(user), user.sub, id);
+  approve(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: ApprovePurchaseDto,
+  ) {
+    return this.purchases.approve(
+      organizationId(user),
+      user.sub,
+      id,
+      dto,
+    );
   }
 
   @ApiOperation({ summary: 'Rechazar un ticket' })

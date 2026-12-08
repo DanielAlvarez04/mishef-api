@@ -161,6 +161,8 @@ export class RejectPurchaseDto {
   reason?: string;
 }
 
+export class ApprovePurchaseDto extends ReviewPurchaseDto {}
+
 export class CreatePurchaseIngredientDto {
   @IsString()
   @MinLength(1)
