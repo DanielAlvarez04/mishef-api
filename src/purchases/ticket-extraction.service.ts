@@ -228,33 +228,44 @@ export class TicketExtractionService {
         JSON.parse(stripJson(completion.content)),
       );
 
-      const supplier = parsed.supplierName
-        ? await this.prisma.supplier.findFirst({
-            where: {
-              organizationId,
-              isActive: true,
-              OR: [
-                {
-                  name: {
-                    equals: parsed.supplierName,
-                    mode: 'insensitive',
-                  },
+      const normalizedSupplier = parsed.supplierName
+        ? normalizeName(parsed.supplierName)
+        : '';
+
+      const supplier =
+        parsed.supplierName || parsed.rfc
+          ? ((await this.prisma.supplier
+              .findMany({
+                where: { organizationId, isActive: true },
+                select: {
+                  id: true,
+                  name: true,
+                  aliases: true,
+                  rfc: true,
                 },
-                ...(parsed.rfc
-                  ? [
-                      {
-                        rfc: {
-                          equals: parsed.rfc,
-                          mode: 'insensitive' as const,
-                        },
-                      },
-                    ]
-                  : []),
-                { aliases: { has: parsed.supplierName } },
-              ],
-            },
-          })
-        : null;
+              })
+              .then((candidates) =>
+                candidates.find((candidate) => {
+                  if (
+                    parsed.rfc &&
+                    candidate.rfc &&
+                    candidate.rfc.trim().toLowerCase() ===
+                      parsed.rfc.trim().toLowerCase()
+                  ) {
+                    return true;
+                  }
+
+                  if (!normalizedSupplier) return false;
+
+                  return (
+                    normalizeName(candidate.name) === normalizedSupplier ||
+                    candidate.aliases.some(
+                      (alias) => normalizeName(alias) === normalizedSupplier,
+                    )
+                  );
+                }),
+              )) ?? null)
+          : null;
 
       const mappings = supplier
         ? await this.prisma.supplierProduct.findMany({
@@ -280,6 +291,10 @@ export class TicketExtractionService {
         ingredientId: string | null;
         quantity: Prisma.Decimal;
         unit: UnitCode;
+        sourceQuantity: Prisma.Decimal;
+        sourceUnit: UnitCode;
+        aliasQuantity: Prisma.Decimal | null;
+        aliasUnit: UnitCode | null;
         unitCostGross: Prisma.Decimal;
         lineTotalGross: Prisma.Decimal;
         confidence: Prisma.Decimal | null;
@@ -332,6 +347,14 @@ export class TicketExtractionService {
           ingredientId: isDiscount ? null : mapping?.ingredientId ?? null,
           quantity,
           unit,
+          sourceQuantity: new Prisma.Decimal(line.quantity).abs(),
+          sourceUnit: toUnitCode(line.unit),
+          aliasQuantity: isDiscount
+            ? null
+            : mapping
+              ? new Prisma.Decimal(mapping.quantity)
+              : null,
+          aliasUnit: isDiscount ? null : mapping?.unit ?? null,
           unitCostGross,
           lineTotalGross: new Prisma.Decimal(line.lineTotalGross),
           confidence:

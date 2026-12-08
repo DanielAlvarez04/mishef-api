@@ -19,6 +19,7 @@ import { RequirePermissions } from '../common/decorators/require-permissions.dec
 import { RolesGuard } from '../common/guards/roles.guard';
 import {
   ApproveFinanceReceiptDto,
+  ClassifyFinanceReceiptDto,
   CreateFinanceAccountDto,
   CreateFinanceCategoryDto,
   CreateFinanceEntryDto,
@@ -304,6 +305,16 @@ export class FinanceController {
   }
 
   @ApiOperation({ summary: 'Tickets de gasto recientes' })
+  @ApiOperation({ summary: 'Clasificar un ticket como gasto o compra' })
+  @RequirePermissions('finance:receipts')
+  @Post('receipts/classify')
+  classify(
+    @CurrentUser() user: JwtUser,
+    @Body() dto: ClassifyFinanceReceiptDto,
+  ) {
+    return this.receipts.classify(organizationId(user), dto);
+  }
+
   @RequirePermissions('finance:receipts')
   @Get('receipts')
   listReceipts(@CurrentUser() user: JwtUser) {

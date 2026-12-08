@@ -443,6 +443,18 @@ export class CreateFinanceReceiptDto {
   mimeType?: string;
 }
 
+export class ClassifyFinanceReceiptDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(300)
+  documentKey!: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  mimeType?: string;
+}
+
 export class FinanceReceiptExtractionQueryDto {
   @IsOptional()
   @IsString()

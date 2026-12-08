@@ -13,7 +13,7 @@ import {
 } from '@prisma/client';
 
 import { QuantityConverter } from '../common/quantity-converter.service';
-import { toCanonicalCost } from '../common/units';
+import { canonicalUnit, toCanonicalCost } from '../common/units';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import {
@@ -25,6 +25,8 @@ import {
   type ImageContentType,
 } from '../uploads/r2';
 import {
+  CreateManualPurchaseDto,
+  CreatePurchaseIngredientDto,
   CreateTicketDto,
   PresignTicketDto,
   RejectPurchaseDto,
@@ -153,6 +155,123 @@ export class PurchasesService {
     return this.get(organizationId, purchase.id);
   }
 
+  async listIngredients(organizationId: string) {
+    return this.prisma.ingredient.findMany({
+      where: { organizationId, isActive: true },
+      select: { id: true, name: true, displayUnit: true },
+      orderBy: { name: 'asc' },
+    });
+  }
+
+  async createIngredient(
+    organizationId: string,
+    dto: CreatePurchaseIngredientDto,
+  ) {
+    const name = dto.name.trim();
+
+    const existing = await this.prisma.ingredient.findFirst({
+      where: { organizationId, name },
+      select: { id: true },
+    });
+
+    if (existing) {
+      throw new ConflictException('Ya existe un insumo con ese nombre');
+    }
+
+    return this.prisma.ingredient.create({
+      data: {
+        organizationId,
+        name,
+        baseUnit: canonicalUnit(dto.displayUnit),
+        displayUnit: dto.displayUnit,
+        unitCost:
+          dto.unitCost === undefined
+            ? null
+            : new Prisma.Decimal(dto.unitCost),
+        currentStock: new Prisma.Decimal(dto.currentStock ?? 0),
+        minStock: new Prisma.Decimal(0),
+      },
+      select: { id: true, name: true, displayUnit: true },
+    });
+  }
+
+  async createManual(
+    organizationId: string,
+    userId: string,
+    branchId: string | null,
+    dto: CreateManualPurchaseDto,
+  ) {
+    if (dto.supplierId) {
+      await this.assertSupplier(organizationId, dto.supplierId);
+    }
+
+    const purchasedAt = new Date(dto.purchasedAt);
+    if (Number.isNaN(purchasedAt.getTime())) {
+      throw new BadRequestException('La fecha de la compra no es válida');
+    }
+
+    const items = await this.prepareItems(organizationId, dto.items);
+    const total = new Prisma.Decimal(dto.total);
+    const linesTotal = items.reduce(
+      (sum, item) => sum.plus(item.lineTotalGross),
+      new Prisma.Decimal(0),
+    );
+
+    if (linesTotal.minus(total).abs().greaterThan(0.5)) {
+      throw new BadRequestException(
+        `La suma de las líneas ($${linesTotal.toFixed(2)}) no coincide con el total ($${total.toFixed(2)}).`,
+      );
+    }
+
+    const purchase = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.purchase.create({
+        data: {
+          organizationId,
+          branchId,
+          supplierId: dto.supplierId ?? null,
+          folio: dto.folio?.trim() || null,
+          purchasedAt,
+          subtotal:
+            dto.subtotal === undefined
+              ? null
+              : new Prisma.Decimal(dto.subtotal),
+          tax: dto.tax === undefined ? null : new Prisma.Decimal(dto.tax),
+          total,
+          status: PurchaseStatus.NEEDS_REVIEW,
+          notes: dto.notes?.trim() || null,
+          createdBy: userId,
+        },
+      });
+
+      for (const item of items) {
+        await tx.purchaseItem.create({
+          data: {
+            purchaseId: created.id,
+            ...item,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          organizationId,
+          userId,
+          action: 'PURCHASE_MANUAL_CREATED',
+          entity: 'Purchase',
+          entityId: created.id,
+          newValues: {
+            items: items.length,
+            total: Number(total),
+          },
+        },
+      });
+
+      return created;
+    });
+
+    return this.get(organizationId, purchase.id);
+  }
+
   async list(
     organizationId: string,
     branchId: string | null,
@@ -271,6 +390,121 @@ export class PurchasesService {
     };
   }
 
+  /**
+   * Normaliza y valida las líneas antes de guardarlas.
+   *
+   * Separa la cantidad impresa en el ticket (`source*`) de la cantidad que entra
+   * al inventario (`quantity/unit`) usando el factor del alias (`alias*`).
+   */
+  private async prepareItems(
+    organizationId: string,
+    items: ReviewPurchaseDto['items'],
+  ) {
+    const list = items ?? [];
+    const ingredientIds = [
+      ...new Set(
+        list
+          .map((item) => item.ingredientId)
+          .filter((value): value is string => Boolean(value)),
+      ),
+    ];
+
+    const ingredients = ingredientIds.length
+      ? await this.prisma.ingredient.findMany({
+          where: {
+            id: { in: ingredientIds },
+            organizationId,
+            isActive: true,
+          },
+          select: {
+            id: true,
+            name: true,
+            baseUnit: true,
+            displayUnit: true,
+          },
+        })
+      : [];
+
+    if (ingredients.length !== ingredientIds.length) {
+      throw new BadRequestException(
+        'Hay ingredientes inactivos o que no pertenecen al negocio',
+      );
+    }
+
+    const byId = new Map(ingredients.map((ingredient) => [ingredient.id, ingredient]));
+    const prepared = [];
+
+    for (const item of list) {
+      const sourceQuantity = new Prisma.Decimal(
+        item.sourceQuantity ?? item.quantity,
+      );
+      const sourceUnit = item.sourceUnit ?? item.unit;
+      const aliasQuantity = new Prisma.Decimal(item.aliasQuantity ?? 1);
+      const aliasUnit = item.aliasUnit ?? item.unit;
+      const quantity = new Prisma.Decimal(item.quantity);
+
+      if (
+        !quantity.gt(0) ||
+        sourceQuantity.lte(0) ||
+        aliasQuantity.lte(0)
+      ) {
+        throw new BadRequestException(
+          `La cantidad de "${item.rawDescription}" debe ser mayor a cero`,
+        );
+      }
+
+      const ingredient = item.ingredientId
+        ? byId.get(item.ingredientId)
+        : null;
+
+      if (item.ingredientId && !ingredient) {
+        throw new BadRequestException(
+          `El ingrediente de "${item.rawDescription}" no está activo`,
+        );
+      }
+
+      if (ingredient) {
+        try {
+          await this.quantities.toBaseUnit(ingredient, quantity, item.unit);
+        } catch (error) {
+          throw new BadRequestException(
+            `Línea "${item.rawDescription}": ${
+              error instanceof Error ? error.message : 'unidad no válida'
+            }`,
+          );
+        }
+      }
+
+      prepared.push({
+        rawDescription: item.rawDescription.trim(),
+        ingredientId: item.ingredientId ?? null,
+        quantity,
+        unit: item.unit,
+        sourceQuantity,
+        sourceUnit,
+        aliasQuantity,
+        aliasUnit,
+        unitCostGross: new Prisma.Decimal(item.unitCostGross),
+        lineTotalGross: new Prisma.Decimal(item.lineTotalGross),
+        confidence:
+          item.confidence === undefined
+            ? null
+            : new Prisma.Decimal(item.confidence),
+        mappingSource: item.mappingSource ?? 'MANUAL',
+        taxRate:
+          item.taxRate === undefined
+            ? null
+            : new Prisma.Decimal(item.taxRate),
+        taxAmount:
+          item.taxAmount === undefined
+            ? null
+            : new Prisma.Decimal(item.taxAmount),
+      });
+    }
+
+    return prepared;
+  }
+
   async updateDraft(
     organizationId: string,
     userId: string,
@@ -287,23 +521,24 @@ export class PurchasesService {
       await this.assertSupplier(organizationId, dto.supplierId);
     }
 
-    if (dto.items && dto.items.length > 0) {
-      const ingredientIds = [
-        ...new Set(
-          dto.items
-            .map((item) => item.ingredientId)
-            .filter((value): value is string => Boolean(value)),
-        ),
-      ];
+    const preparedItems = dto.items?.length
+      ? await this.prepareItems(organizationId, dto.items)
+      : null;
 
-      if (ingredientIds.length > 0) {
-        const found = await this.prisma.ingredient.count({
-          where: { id: { in: ingredientIds }, organizationId },
-        });
+    if (preparedItems) {
+      const linesTotal = preparedItems.reduce(
+        (sum, item) => sum.plus(item.lineTotalGross),
+        new Prisma.Decimal(0),
+      );
+      const total =
+        dto.total !== undefined
+          ? new Prisma.Decimal(dto.total)
+          : current.total;
 
-        if (found !== ingredientIds.length) {
-          throw new BadRequestException('Hay ingredientes que no pertenecen al negocio');
-        }
+      if (linesTotal.minus(total).abs().greaterThan(0.5)) {
+        throw new BadRequestException(
+          `La suma de las líneas ($${linesTotal.toFixed(2)}) no coincide con el total ($${total.toFixed(2)}).`,
+        );
       }
     }
 
@@ -361,32 +596,14 @@ export class PurchasesService {
         });
       }
 
-      if (hasItems) {
+      if (preparedItems) {
         await tx.purchaseItem.deleteMany({ where: { purchaseId: current.id } });
 
-        for (const item of dto.items ?? []) {
+        for (const item of preparedItems) {
           await tx.purchaseItem.create({
             data: {
               purchaseId: current.id,
-              rawDescription: item.rawDescription.trim(),
-              ingredientId: item.ingredientId ?? null,
-              quantity: new Prisma.Decimal(item.quantity),
-              unit: item.unit,
-              unitCostGross: new Prisma.Decimal(item.unitCostGross),
-              lineTotalGross: new Prisma.Decimal(item.lineTotalGross),
-              confidence:
-                item.confidence === undefined
-                  ? null
-                  : new Prisma.Decimal(item.confidence),
-              mappingSource: item.mappingSource ?? 'MANUAL',
-              taxRate:
-                item.taxRate === undefined
-                  ? null
-                  : new Prisma.Decimal(item.taxRate),
-              taxAmount:
-                item.taxAmount === undefined
-                  ? null
-                  : new Prisma.Decimal(item.taxAmount),
+              ...item,
             },
           });
         }
@@ -601,11 +818,27 @@ export class PurchasesService {
 
       if (purchase.supplierId) {
         for (const row of prepared) {
-          if (row.item.mappingSource !== 'AI') continue;
+          // Las compras viejas no tienen el factor separado; no las usamos
+          // para aprender un alias con una cantidad incorrecta.
+          if (
+            !row.item.aliasQuantity ||
+            !row.item.aliasUnit ||
+            !row.item.sourceQuantity
+          ) {
+            continue;
+          }
 
           const normalizedName = normalizeName(row.item.rawDescription);
 
           if (!normalizedName) continue;
+
+          const aliasQuantity = row.item.aliasQuantity ?? row.item.quantity;
+          const aliasUnit = row.item.aliasUnit ?? row.item.unit;
+          const sourceQuantity =
+            row.item.sourceQuantity ?? row.item.quantity;
+          const ticketUnitCost = sourceQuantity.gt(0)
+            ? row.item.lineTotalGross.div(sourceQuantity)
+            : row.item.unitCostGross;
 
           await tx.supplierProduct.upsert({
             where: {
@@ -619,15 +852,18 @@ export class PurchasesService {
               rawName: row.item.rawDescription,
               normalizedName,
               ingredientId: row.ingredient.id,
-              quantity: row.item.quantity,
-              unit: row.item.unit,
-              lastUnitCostGross: row.item.unitCostGross,
+              quantity: aliasQuantity,
+              unit: aliasUnit,
+              lastUnitCostGross: ticketUnitCost,
               timesSeen: 1,
               lastSeenAt: new Date(),
             },
             update: {
+              rawName: row.item.rawDescription,
               ingredientId: row.ingredient.id,
-              lastUnitCostGross: row.item.unitCostGross,
+              quantity: aliasQuantity,
+              unit: aliasUnit,
+              lastUnitCostGross: ticketUnitCost,
               timesSeen: { increment: 1 },
               lastSeenAt: new Date(),
             },

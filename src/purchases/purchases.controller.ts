@@ -19,6 +19,8 @@ import { CurrentBranch } from '../common/decorators/current-branch.decorator';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
 import {
+  CreateManualPurchaseDto,
+  CreatePurchaseIngredientDto,
   CreateTicketDto,
   PresignTicketDto,
   RejectPurchaseDto,
@@ -58,6 +60,22 @@ export class PurchasesController {
     );
   }
 
+  @ApiOperation({ summary: 'Registrar una compra manual' })
+  @RequirePermissions('purchases:manage')
+  @Post()
+  createManual(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+    @Body() dto: CreateManualPurchaseDto,
+  ) {
+    return this.purchases.createManual(
+      organizationId(user),
+      user.sub,
+      branchId,
+      dto,
+    );
+  }
+
   @ApiOperation({ summary: 'Extraer las líneas de un ticket con visión' })
   @RequirePermissions('purchases:manage')
   @Post(':id/extract')
@@ -84,6 +102,23 @@ export class PurchasesController {
       to,
       search,
     });
+  }
+
+  @ApiOperation({ summary: 'Insumos disponibles para mapear compras' })
+  @RequirePermissions('purchases:read')
+  @Get('ingredients')
+  listIngredients(@CurrentUser() user: JwtUser) {
+    return this.purchases.listIngredients(organizationId(user));
+  }
+
+  @ApiOperation({ summary: 'Crear un insumo desde una compra' })
+  @RequirePermissions('purchases:manage')
+  @Post('ingredients')
+  createIngredient(
+    @CurrentUser() user: JwtUser,
+    @Body() dto: CreatePurchaseIngredientDto,
+  ) {
+    return this.purchases.createIngredient(organizationId(user), dto);
   }
 
   @ApiOperation({ summary: 'Métricas de auto-mapeo y estado de compras' })

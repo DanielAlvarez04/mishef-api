@@ -3523,6 +3523,12 @@ model PurchaseItem {
   ingredientId   String?
   quantity       Decimal  @db.Decimal(12, 4)
   unit           UnitCode
+  /// Cantidad y unidad que el proveedor imprime en el ticket.
+  sourceQuantity Decimal? @db.Decimal(12, 4)
+  sourceUnit     UnitCode?
+  /// Cuánto inventario aporta una unidad del ticket (1 caja = 12 L).
+  aliasQuantity  Decimal? @db.Decimal(12, 4)
+  aliasUnit      UnitCode?
   /// Costo por unidad capturada; la aprobación lo convierte a la unidad del ingrediente.
   unitCostGross  Decimal  @db.Decimal(12, 6)
   lineTotalGross Decimal  @db.Decimal(12, 2)

@@ -24,6 +24,7 @@ import {
 } from '../uploads/r2';
 import {
   ApproveFinanceReceiptDto,
+  ClassifyFinanceReceiptDto,
   CreateFinanceReceiptDto,
   PresignFinanceReceiptDto,
 } from './dto/finance.dto';
@@ -307,6 +308,104 @@ export class FinanceReceiptService {
       ...document,
       documentUrl: await presignGetUrl(document.r2Key).catch(() => null),
     };
+  }
+
+  async classify(
+    organizationId: string,
+    dto: ClassifyFinanceReceiptDto,
+  ) {
+    if (!dto.documentKey.startsWith(`${organizationId}/tickets/`)) {
+      throw new BadRequestException('El archivo no pertenece a este negocio');
+    }
+
+    const mimeType =
+      dto.mimeType?.trim().toLowerCase() ||
+      (dto.documentKey.endsWith('.pdf') ? PDF_TYPE : 'image/jpeg');
+    const isPdf = mimeType === PDF_TYPE;
+    const resolved = await this.resolveAiTarget(isPdf);
+
+    if (!resolved) {
+      throw new ServiceUnavailableException(
+        'La organización no tiene un modelo de IA configurado',
+      );
+    }
+
+    await this.assertQuota(organizationId);
+
+    try {
+      const original = await getR2Object(dto.documentKey);
+
+      if (!original) {
+        throw new BadRequestException('No se pudo leer el archivo de R2');
+      }
+
+      let dataUri: string;
+
+      if (isPdf) {
+        dataUri = `data:application/pdf;base64,${original.toString('base64')}`;
+      } else {
+        const image = await sharp(original)
+          .rotate()
+          .resize({ width: 1400, withoutEnlargement: true })
+          .jpeg({ quality: 78 })
+          .toBuffer();
+        dataUri = `data:image/jpeg;base64,${image.toString('base64')}`;
+      }
+
+      const completion = await this.client.completeDocument({
+        baseUrl: resolved.baseUrl,
+        apiKey: resolved.apiKey,
+        model: resolved.model,
+        dataUri,
+        maxTokens: 220,
+        prompt: [
+          'Clasifica este ticket para un restaurante mexicano.',
+          'Devuelve SOLO JSON: {"kind":"purchase|expense","confidence":0.0,"reason":"..."}',
+          'Usa "purchase" si es un ticket de supermercado, mayorista o proveedor con líneas de productos/insumos que entran al inventario (Bodega Aurrera, Walmart, La Comer, HEB, Soriana, proveedor local).',
+          'Usa "expense" si es un gasto operativo sin inventario: renta, luz, agua, internet, mantenimiento, publicidad, servicios, comidas, papelería, etc.',
+          'Si hay duda, usa "expense" y baja la confianza por debajo de 0.5.',
+        ].join(' '),
+      });
+
+      if (!completion.content) {
+        return {
+          kind: 'expense' as const,
+          confidence: 0,
+          reason: 'El modelo no devolvió una clasificación',
+        };
+      }
+
+      const parsed = JSON.parse(stripJson(completion.content)) as {
+        kind?: string;
+        confidence?: number;
+        reason?: string;
+      };
+      const kind = parsed.kind === 'purchase' ? 'purchase' : 'expense';
+      const confidence =
+        typeof parsed.confidence === 'number' &&
+        parsed.confidence >= 0 &&
+        parsed.confidence <= 1
+          ? parsed.confidence
+          : 0.5;
+
+      return {
+        kind,
+        confidence,
+        reason: parsed.reason?.trim() || null,
+      };
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo clasificar el ticket: ${
+          error instanceof Error ? error.message : 'error desconocido'
+        }`,
+      );
+
+      return {
+        kind: 'expense' as const,
+        confidence: 0,
+        reason: 'No se pudo clasificar; se tratará como gasto',
+      };
+    }
   }
 
   async extract(organizationId: string, userId: string, id: string) {
