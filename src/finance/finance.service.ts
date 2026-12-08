@@ -1080,7 +1080,10 @@ export class FinanceService {
 
     let total = 0;
     let incomplete = 0;
-    const gaps: CogsGap[] = [];
+    const gapMap = new Map<
+      string,
+      { gap: CogsGap; reasons: Set<string> }
+    >();
 
     for (const line of items) {
       const recipe = recipeFor(
@@ -1140,25 +1143,46 @@ export class FinanceService {
 
       if (!complete) {
         incomplete += line.quantity;
-        gaps.push({
-          itemId: line.item.id,
-          itemName: line.item.name,
-          variantId: line.itemVariantId,
-          variantName: line.variantName,
-          quantity: line.quantity,
-          reason: missing.length
-            ? `Sin costo: ${[...new Set(missing)].join(', ')}`
-            : recipe
-              ? 'Receta incompleta'
-              : line.item.isCombo
-                ? 'Combo sin costo'
-                : 'Sin receta ni costo manual',
-        });
+
+        const reason = missing.length
+          ? `Sin costo: ${[...new Set(missing)].join(', ')}`
+          : recipe
+            ? 'Receta incompleta'
+            : line.item.isCombo
+              ? 'Combo sin costo'
+              : 'Sin receta ni costo manual';
+        const key = `${line.item.id}-${line.itemVariantId ?? 'base'}`;
+        const current = gapMap.get(key);
+
+        if (current) {
+          current.gap.quantity += line.quantity;
+          current.reasons.add(reason);
+        } else {
+          gapMap.set(key, {
+            gap: {
+              itemId: line.item.id,
+              itemName: line.item.name,
+              variantId: line.itemVariantId,
+              variantName: line.variantName,
+              quantity: line.quantity,
+              reason,
+            },
+            reasons: new Set([reason]),
+          });
+        }
+
         continue;
       }
 
       total += cost * line.quantity;
     }
+
+    const gaps = [...gapMap.values()]
+      .map(({ gap, reasons }) => ({
+        ...gap,
+        reason: [...reasons].join(' · '),
+      }))
+      .sort((left, right) => right.quantity - left.quantity);
 
     return { total, incomplete, gaps };
   }
