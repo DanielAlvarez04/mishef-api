@@ -14,6 +14,7 @@ export interface FinanceAmountsInput {
   lines?: FinanceLineInput[];
   subtotal?: number;
   tax?: number;
+  ieps?: number;
   total?: number;
 }
 
@@ -31,6 +32,7 @@ export interface FinanceComputedLine {
 export interface FinanceComputedAmounts {
   subtotal: number;
   tax: number;
+  ieps: number;
   total: number;
   lines: FinanceComputedLine[];
 }
@@ -75,22 +77,31 @@ export function computeFinanceEntryAmounts(
     return {
       subtotal: round2(lines.reduce((sum, line) => sum + line.subtotal, 0)),
       tax: round2(lines.reduce((sum, line) => sum + line.tax, 0)),
-      total: round2(lines.reduce((sum, line) => sum + line.total, 0)),
+      ieps: round2(input.ieps ?? 0),
+      total: round2(
+        lines.reduce((sum, line) => sum + line.total, 0) + (input.ieps ?? 0),
+      ),
       lines,
     };
   }
 
   const tax = input.tax ?? 0;
-  const total = input.total ?? (input.subtotal ?? 0) + tax;
-  const subtotal = input.subtotal ?? total - tax;
+  const ieps = input.ieps ?? 0;
+  const total = input.total ?? (input.subtotal ?? 0) + tax + ieps;
+  const subtotal = input.subtotal ?? total - tax - ieps;
 
   if (total <= 0) {
     throw new BadRequestException('El total debe ser mayor a 0');
   }
 
+  if (subtotal < 0) {
+    throw new BadRequestException('El total no cubre el IVA y el IEPS');
+  }
+
   return {
     subtotal: round2(subtotal),
     tax: round2(tax),
+    ieps: round2(ieps),
     total: round2(total),
     lines: [],
   };

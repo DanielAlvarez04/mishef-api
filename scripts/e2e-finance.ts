@@ -173,6 +173,7 @@ async function main() {
       description: `${MARKER} gasto manual`,
       total: 123.45,
       tax: 17.03,
+      ieps: 5,
       accountId: bank.id,
       categoryId: rent.id,
     });
@@ -183,9 +184,14 @@ async function main() {
     );
     if (manual.body?.id) createdEntryIds.push(manual.body.id);
     check(
-      'calcula subtotal sin IVA',
-      Number(manual.body?.subtotal) === 106.42,
+      'calcula subtotal sin IVA ni IEPS',
+      Number(manual.body?.subtotal) === 101.42,
       String(manual.body?.subtotal),
+    );
+    check(
+      'guarda el IEPS',
+      Number(manual.body?.ieps) === 5,
+      String(manual.body?.ieps),
     );
 
     const listed = await client.get(
@@ -313,6 +319,7 @@ async function main() {
             description: `${MARKER} ticket imagen`,
             total,
             tax: Number(data.tax ?? 0),
+            ieps: Number(data.iepsPrinted ?? 0),
             categoryId: extracted.body.mapping?.categoryId ?? cogs.id,
             accountId: bank.id,
           },
@@ -322,6 +329,12 @@ async function main() {
           (approved.status === 201 || approved.status === 200) &&
             Boolean(approved.body?.id),
           JSON.stringify(approved.body),
+        );
+        check(
+          'guarda el IEPS del ticket',
+          Number(approved.body?.ieps ?? 0) ===
+            Number(data.iepsPrinted ?? 0),
+          String(approved.body?.ieps),
         );
         if (approved.body?.id) createdEntryIds.push(approved.body.id);
       }

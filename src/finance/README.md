@@ -25,6 +25,8 @@ Ventas netas (sin IVA, sin propinas)
   inflada.
 - Las propinas no son ingreso del restaurante: se excluyen de ventas netas.
 - El IVA es pass-through: no se resta como gasto.
+- El IEPS se guarda en `FinanceEntry.ieps` y tampoco se resta como gasto; no
+  forma parte del IVA acreditable.
 
 ### Flujo de caja
 

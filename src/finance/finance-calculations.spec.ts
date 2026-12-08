@@ -25,6 +25,25 @@ describe('computeFinanceEntryAmounts', () => {
     expect(result.total).toBe(116);
   });
 
+  it('deriva el subtotal desde el total, el IVA y el IEPS', () => {
+    const result = computeFinanceEntryAmounts({
+      total: 116,
+      tax: 16,
+      ieps: 5,
+    });
+
+    expect(result.subtotal).toBe(95);
+    expect(result.tax).toBe(16);
+    expect(result.ieps).toBe(5);
+    expect(result.total).toBe(116);
+  });
+
+  it('rechaza un total que no cubre IVA e IEPS', () => {
+    expect(() =>
+      computeFinanceEntryAmounts({ total: 10, tax: 8, ieps: 5 }),
+    ).toThrow(BadRequestException);
+  });
+
   it('usa el total capturado cuando no hay líneas ni IVA', () => {
     const result = computeFinanceEntryAmounts({ total: 250 });
 

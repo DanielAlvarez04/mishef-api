@@ -289,6 +289,7 @@ export class FinanceService {
         currency: dto.currency?.trim().toUpperCase() || 'MXN',
         subtotal: decimal(computed.subtotal),
         tax: decimal(computed.tax),
+        ieps: decimal(computed.ieps),
         total: decimal(computed.total),
         categoryId: dto.categoryId ?? null,
         accountId: dto.accountId ?? null,
@@ -395,24 +396,22 @@ export class FinanceService {
       await this.assertSupplier(scope.organizationId, dto.supplierId);
     }
 
-    const subtotal =
+    const nextTax = dto.tax !== undefined ? dto.tax : Number(entry.tax);
+    const nextIeps = dto.ieps !== undefined ? dto.ieps : Number(entry.ieps);
+    const nextTotal = dto.total !== undefined ? dto.total : Number(entry.total);
+    const nextSubtotal =
       dto.subtotal !== undefined
         ? dto.subtotal
-        : dto.total !== undefined
-          ? Number(entry.subtotal) + Number(dto.total) - Number(entry.total)
-          : undefined;
-    const tax =
-      dto.tax !== undefined
-        ? dto.tax
-        : dto.total !== undefined
-          ? Number(entry.tax) + Number(dto.total) - Number(entry.total)
-          : undefined;
-    const total =
-      dto.total !== undefined
-        ? dto.total
-        : subtotal !== undefined && tax !== undefined
-          ? subtotal + tax
-          : undefined;
+        : nextTotal - nextTax - nextIeps;
+    const amountsChanged =
+      dto.subtotal !== undefined ||
+      dto.tax !== undefined ||
+      dto.ieps !== undefined ||
+      dto.total !== undefined;
+
+    if (amountsChanged && nextSubtotal < 0) {
+      throw new BadRequestException('El total no cubre el IVA y el IEPS');
+    }
 
     const updated = await this.prisma.financeEntry.update({
       where: { id },
@@ -439,9 +438,14 @@ export class FinanceService {
         ...(dto.reference !== undefined
           ? { reference: dto.reference?.trim() || null }
           : {}),
-        ...(subtotal !== undefined ? { subtotal: decimal(subtotal) } : {}),
-        ...(tax !== undefined ? { tax: decimal(tax) } : {}),
-        ...(total !== undefined ? { total: decimal(total) } : {}),
+        ...(amountsChanged
+          ? {
+              subtotal: decimal(nextSubtotal),
+              tax: decimal(nextTax),
+              ieps: decimal(nextIeps),
+              total: decimal(nextTotal),
+            }
+          : {}),
         ...(dto.notes !== undefined ? { notes: dto.notes?.trim() || null } : {}),
         ...(dto.cfdiUuid !== undefined
           ? { cfdiUuid: dto.cfdiUuid?.trim() || null }

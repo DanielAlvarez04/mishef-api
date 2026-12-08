@@ -3737,6 +3737,7 @@ model FinanceEntry {
   currency       String                @default("MXN")
   subtotal       Decimal               @default(0) @db.Decimal(12, 2)
   tax            Decimal               @default(0) @db.Decimal(12, 2)
+  ieps           Decimal               @default(0) @db.Decimal(12, 2)
   total          Decimal               @default(0) @db.Decimal(12, 2)
   categoryId     String?
   accountId      String?

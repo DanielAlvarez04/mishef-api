@@ -236,6 +236,11 @@ export class CreateFinanceEntryDto {
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
+  ieps?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
   total?: number;
 
   @IsOptional()
@@ -321,6 +326,11 @@ export class UpdateFinanceEntryDto {
   @IsNumber({ maxDecimalPlaces: 2 })
   @Min(0)
   tax?: number;
+
+  @IsOptional()
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  ieps?: number;
 
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
