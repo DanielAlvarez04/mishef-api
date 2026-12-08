@@ -71,16 +71,14 @@ export class AnalyticsService {
       ]
 
       // Modo práctica: se descarta la analítica de operación mientras la
-      // organización esté dentro de su ventana de práctica.
+      // organización lo tenga activo. Ahora se desactiva manualmente.
       let rows = inputs
 
       if (organizationIds.length > 0) {
-        const now = new Date()
         const practicing = await this.prisma.organization.findMany({
           where: {
             id: { in: organizationIds },
             practiceMode: true,
-            OR: [{ practiceUntil: null }, { practiceUntil: { gt: now } }],
           },
           select: { id: true },
         })

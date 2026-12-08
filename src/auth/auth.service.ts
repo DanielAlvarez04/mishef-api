@@ -25,7 +25,6 @@ import {
   normalizeSlug,
   slugify,
 } from '../common/slug';
-import { PRACTICE_WINDOW_MS } from '../common/practice';
 import { isValidUsername, normalizeUsername } from '../common/usernames';
 import { permissionsForRoles } from '../common/permissions';
 import {
@@ -682,7 +681,7 @@ export class AuthService {
             name: organizationName,
             slug: buildPendingOrganizationSlug(),
             practiceMode: true,
-            practiceUntil: new Date(Date.now() + PRACTICE_WINDOW_MS),
+            practiceUntil: null,
             useCoreCategories: false,
             useCoreRecipeCategories: false,
             useCoreOptionGroups: false,
@@ -1210,10 +1209,7 @@ export class AuthService {
     const organization = membership?.organization
       ? {
           ...organizationFields,
-          practiceActive:
-            membership.organization.practiceMode &&
-            (!membership.organization.practiceUntil ||
-              membership.organization.practiceUntil > new Date()),
+          practiceActive: membership.organization.practiceMode,
         }
       : null;
 
@@ -1719,7 +1715,7 @@ export class AuthService {
           // onboarding. En el registro solo se reserva un placeholder.
           slug: buildPendingOrganizationSlug(),
           practiceMode: true,
-          practiceUntil: new Date(Date.now() + PRACTICE_WINDOW_MS),
+          practiceUntil: null,
           useCoreCategories: false,
           useCoreRecipeCategories: false,
           useCoreOptionGroups: false,

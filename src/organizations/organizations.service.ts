@@ -9,7 +9,6 @@ import { Prisma } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
 import { resolveCname, resolveTxt } from 'node:dns/promises';
 import { PrismaService } from '../prisma/prisma.service';
-import { PRACTICE_WINDOW_MS } from '../common/practice';
 import { isEmptyPatch, sameDecimal, sameStringSet } from '../common/patch';
 import {
   isValidDomain,
@@ -105,9 +104,7 @@ export class OrganizationsService {
       useCoreSuggestions: organization.useCoreSuggestions ?? false,
       practiceMode: organization.practiceMode,
       practiceUntil: organization.practiceUntil?.toISOString() ?? null,
-      practiceActive:
-        organization.practiceMode &&
-        (!organization.practiceUntil || organization.practiceUntil > new Date()),
+      practiceActive: organization.practiceMode,
     };
   }
 
@@ -1092,19 +1089,15 @@ export class OrganizationsService {
     }
 
     if (dto.practiceMode !== undefined) {
-      const currentPracticeActive =
-        current.practiceMode &&
-        (!current.practiceUntil || current.practiceUntil > new Date())
-
       if (!dto.practiceMode) {
         if (current.practiceMode || current.practiceUntil) {
           data.practiceMode = false
           data.practiceUntil = null
         }
-      } else if (!currentPracticeActive) {
-        // Activar desde Configuración también abre una ventana de 48 horas.
+      } else if (!current.practiceMode) {
+        // El modo práctica ahora es manual: no hay ventana automática.
         data.practiceMode = true
-        data.practiceUntil = new Date(Date.now() + PRACTICE_WINDOW_MS)
+        data.practiceUntil = null
       }
     }
 
@@ -1141,9 +1134,7 @@ export class OrganizationsService {
       useCoreSuggestions: organization.useCoreSuggestions ?? false,
       practiceMode: organization.practiceMode,
       practiceUntil: organization.practiceUntil?.toISOString() ?? null,
-      practiceActive:
-        organization.practiceMode &&
-        (!organization.practiceUntil || organization.practiceUntil > new Date()),
+      practiceActive: organization.practiceMode,
     };
   }
 
