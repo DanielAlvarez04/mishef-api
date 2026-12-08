@@ -4,6 +4,8 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
 import {
   AiDocumentStatus,
@@ -56,8 +58,11 @@ function metaObject(value: unknown): Record<string, unknown> {
 }
 
 @Injectable()
-export class PurchasesService {
+export class PurchasesService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PurchasesService.name);
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private sweepKickoff: NodeJS.Timeout | null = null;
+  private readonly sweeping = new Set<string>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -66,6 +71,72 @@ export class PurchasesService {
     private readonly extraction: TicketExtractionService,
     private readonly queue: TicketQueueService,
   ) {}
+
+  onModuleInit() {
+    if (process.env.NODE_ENV === 'test') return;
+
+    // Respaldo para tickets que quedaron en PROCESSING porque el worker no
+    // estaba disponible. Corre cada minuto y toma los que llevan 5+ minutos.
+    this.sweepKickoff = setTimeout(() => {
+      void this.recoverStuckPurchases();
+    }, 10_000);
+    this.sweepTimer = setInterval(() => {
+      void this.recoverStuckPurchases();
+    }, 60_000);
+  }
+
+  onModuleDestroy() {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    if (this.sweepKickoff) clearTimeout(this.sweepKickoff);
+  }
+
+  private runExtraction(organizationId: string, purchaseId: string) {
+    if (this.sweeping.has(purchaseId)) return;
+
+    this.sweeping.add(purchaseId);
+
+    void this.extraction
+      .extract(organizationId, purchaseId)
+      .catch((error) => {
+        this.logger.warn(
+          `Extracción de respaldo falló para ${purchaseId}: ${
+            error instanceof Error ? error.message : 'error desconocido'
+          }`,
+        );
+      })
+      .finally(() => {
+        this.sweeping.delete(purchaseId);
+      });
+  }
+
+  private async recoverStuckPurchases() {
+    const cutoff = new Date(Date.now() - 5 * 60 * 1000);
+
+    try {
+      const stuck = await this.prisma.purchase.findMany({
+        where: {
+          status: PurchaseStatus.PROCESSING,
+          updatedAt: { lt: cutoff },
+        },
+        select: { id: true, organizationId: true },
+        orderBy: { updatedAt: 'asc' },
+        take: 10,
+      });
+
+      for (const purchase of stuck) {
+        this.logger.warn(
+          `Ticket ${purchase.id} llevaba 5+ minutos en PROCESSING; reintentando lectura.`,
+        );
+        this.runExtraction(purchase.organizationId, purchase.id);
+      }
+    } catch (error) {
+      this.logger.warn(
+        `No se pudo barrer tickets atascados: ${
+          error instanceof Error ? error.message : 'error desconocido'
+        }`,
+      );
+    }
+  }
 
   async presignTicket(organizationId: string, dto: PresignTicketDto) {
     const type = dto.contentType as ImageContentType;
@@ -138,18 +209,22 @@ export class PurchasesService {
       documentKey: dto.documentKey,
     });
 
-    const queued = await this.queue.enqueue(purchase.id, organizationId);
+    const inline =
+      process.env.NODE_ENV !== 'production' ||
+      process.env.TICKET_EXTRACTION_INLINE === '1';
 
-    if (!queued) {
-      // Si pg-boss no está disponible, no dejamos el ticket colgado en
-      // PROCESSING: la extracción de respaldo corre en este proceso.
-      void this.extraction.extract(organizationId, purchase.id).catch((error) => {
-        this.logger.warn(
-          `Extracción de respaldo falló para ${purchase.id}: ${
-            error instanceof Error ? error.message : 'error desconocido'
-          }`,
-        );
-      });
+    if (!inline) {
+      const queued = await this.queue.enqueue(purchase.id, organizationId);
+
+      if (!queued) {
+        // Si pg-boss no está disponible, no dejamos el ticket colgado en
+        // PROCESSING: la extracción de respaldo corre en este proceso.
+        this.runExtraction(organizationId, purchase.id);
+      }
+    } else {
+      // En desarrollo (o con TICKET_EXTRACTION_INLINE=1) no hay worker:
+      // procesamos aquí para que el ticket no se quede atascado.
+      this.runExtraction(organizationId, purchase.id);
     }
 
     return this.get(organizationId, purchase.id);
