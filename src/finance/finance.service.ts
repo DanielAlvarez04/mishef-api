@@ -39,6 +39,15 @@ interface DateRange {
   to: Date;
 }
 
+export interface CogsGap {
+  itemId: string;
+  itemName: string;
+  variantId: string | null;
+  variantName: string | null;
+  quantity: number;
+  reason: string;
+}
+
 const round2 = (value: number) =>
   Math.round((value + Number.EPSILON) * 100) / 100;
 
@@ -775,6 +784,7 @@ export class FinanceService {
       cogs: {
         total: round2(cogs.total),
         incompleteLines: cogs.incomplete,
+        gaps: cogs.gaps.slice(0, 50),
       },
       opex: round2(opex),
       payroll: round2(payroll),
@@ -928,7 +938,23 @@ export class FinanceService {
     range: DateRange,
     orderIds: string[],
   ) {
-    if (orderIds.length === 0) return { total: 0, incomplete: 0 };
+    if (orderIds.length === 0) {
+      return { total: 0, incomplete: 0, gaps: [] as CogsGap[] };
+    }
+
+    const recipeSelect = {
+      where: { isActive: true },
+      select: {
+        variantId: true,
+        ingredients: {
+          select: {
+            quantity: true,
+            isOptional: true,
+            ingredient: { select: { name: true, unitCost: true } },
+          },
+        },
+      },
+    } as const;
 
     const items = await this.prisma.orderItem.findMany({
       where: {
@@ -943,17 +969,33 @@ export class FinanceService {
       select: {
         itemVariantId: true,
         quantity: true,
+        variantName: true,
+        variant: { select: { manualCost: true, recipeFactor: true } },
         item: {
           select: {
-            recipes: {
-              where: { isActive: true },
+            id: true,
+            name: true,
+            isCombo: true,
+            manualCost: true,
+            recipes: recipeSelect,
+            comboComponents: {
               select: {
-                variantId: true,
-                ingredients: {
+                quantity: true,
+                componentVariantId: true,
+                componentItem: {
                   select: {
-                    quantity: true,
-                    isOptional: true,
-                    ingredient: { select: { unitCost: true } },
+                    id: true,
+                    name: true,
+                    isCombo: true,
+                    manualCost: true,
+                    recipes: recipeSelect,
+                  },
+                },
+                variant: {
+                  select: {
+                    manualCost: true,
+                    recipeFactor: true,
+                    recipes: recipeSelect,
                   },
                 },
               },
@@ -963,41 +1005,162 @@ export class FinanceService {
       },
     });
 
-    let total = 0;
-    let incomplete = 0;
+    type Recipe = (typeof items)[number]['item']['recipes'][number];
+    type Component = (typeof items)[number]['item']['comboComponents'][number];
 
-    for (const line of items) {
-      const recipe =
-        line.item.recipes.find(
-          (candidate) => candidate.variantId === line.itemVariantId,
-        ) ??
-        line.item.recipes.find((candidate) => candidate.variantId === null);
+    const recipeFor = (
+      recipes: Recipe[],
+      variantId: string | null,
+    ): Recipe | undefined =>
+      recipes.find((candidate) => candidate.variantId === variantId) ??
+      recipes.find((candidate) => candidate.variantId === null);
 
-      if (!recipe) {
-        incomplete += line.quantity;
-        continue;
-      }
-
-      let unitCost = 0;
-      let missing = false;
+    const recipeCost = (recipe: Recipe, factor: number) => {
+      let cost = 0;
+      const missing: string[] = [];
 
       for (const ingredient of recipe.ingredients) {
         if (ingredient.isOptional) continue;
 
-        const cost = asNumber(ingredient.ingredient.unitCost);
-        if (cost <= 0) {
-          missing = true;
+        const unitCost = Number(ingredient.ingredient.unitCost);
+        if (unitCost <= 0) {
+          missing.push(ingredient.ingredient.name);
           continue;
         }
 
-        unitCost += asNumber(ingredient.quantity) * cost;
+        cost += Number(ingredient.quantity) * unitCost;
       }
 
-      if (missing) incomplete += line.quantity;
-      total += unitCost * line.quantity;
+      return { cost: cost * factor, complete: missing.length === 0, missing };
+    };
+
+    const componentCost = (component: Component) => {
+      const recipes = [
+        ...(component.variant?.recipes ?? []),
+        ...component.componentItem.recipes,
+      ] as Recipe[];
+      const recipe = recipeFor(recipes, component.componentVariantId);
+      const factor =
+        component.componentVariantId && recipe?.variantId === null
+          ? Number(component.variant?.recipeFactor ?? 1)
+          : 1;
+
+      const result = recipe ? recipeCost(recipe, factor) : null;
+
+      if (result?.complete) {
+        return {
+          cost: result.cost * component.quantity,
+          complete: true,
+          missing: [] as string[],
+        };
+      }
+
+      const manual = Number(
+        component.variant?.manualCost ??
+          component.componentItem.manualCost ??
+          0,
+      );
+
+      if (manual > 0) {
+        return {
+          cost: manual * component.quantity,
+          complete: true,
+          missing: [] as string[],
+        };
+      }
+
+      return {
+        cost: 0,
+        complete: false,
+        missing: result?.missing.length
+          ? result.missing
+          : [`${component.componentItem.name} sin receta ni costo`],
+      };
+    };
+
+    let total = 0;
+    let incomplete = 0;
+    const gaps: CogsGap[] = [];
+
+    for (const line of items) {
+      const recipe = recipeFor(
+        line.item.recipes as Recipe[],
+        line.itemVariantId,
+      );
+      const factor =
+        line.itemVariantId && recipe?.variantId === null
+          ? Number(line.variant?.recipeFactor ?? 1)
+          : 1;
+
+      let cost = 0;
+      let complete = false;
+      let missing: string[] = [];
+
+      if (recipe) {
+        const result = recipeCost(recipe, factor);
+        cost = result.cost;
+        complete = result.complete;
+        missing = result.missing;
+      }
+
+      if (!complete && line.item.isCombo) {
+        let comboCost = 0;
+        let comboComplete = true;
+        const comboMissing: string[] = [];
+
+        for (const component of line.item.comboComponents) {
+          const result = componentCost(component);
+          comboCost += result.cost;
+          if (!result.complete) {
+            comboComplete = false;
+            comboMissing.push(...result.missing);
+          }
+        }
+
+        if (comboComplete) {
+          cost = comboCost;
+          complete = true;
+          missing = [];
+        } else {
+          missing = comboMissing;
+        }
+      }
+
+      if (!complete) {
+        const manual = Number(
+          line.variant?.manualCost ?? line.item.manualCost ?? 0,
+        );
+
+        if (manual > 0) {
+          cost = manual;
+          complete = true;
+          missing = [];
+        }
+      }
+
+      if (!complete) {
+        incomplete += line.quantity;
+        gaps.push({
+          itemId: line.item.id,
+          itemName: line.item.name,
+          variantId: line.itemVariantId,
+          variantName: line.variantName,
+          quantity: line.quantity,
+          reason: missing.length
+            ? `Sin costo: ${[...new Set(missing)].join(', ')}`
+            : recipe
+              ? 'Receta incompleta'
+              : line.item.isCombo
+                ? 'Combo sin costo'
+                : 'Sin receta ni costo manual',
+        });
+        continue;
+      }
+
+      total += cost * line.quantity;
     }
 
-    return { total, incomplete };
+    return { total, incomplete, gaps };
   }
 
   /**

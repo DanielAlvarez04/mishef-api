@@ -70,6 +70,11 @@ const lineSchema = z.object({
   tax: optionalSignedNumber,
 });
 
+const taxLineSchema = z.object({
+  label: z.string().trim().min(1),
+  amount: z.coerce.number(),
+});
+
 const receiptSchema = z.object({
   documentType: optionalText,
   merchantName: optionalText,
@@ -80,12 +85,15 @@ const receiptSchema = z.object({
   currency: optionalText,
   lines: z.array(lineSchema).default([]),
   subtotal: optionalNumber,
+  subtotalPrinted: optionalNumber,
   discounts: optionalNumber,
   tax: optionalNumber,
   ivaPrinted: optionalNumber,
   iepsPrinted: optionalNumber,
   taxLabel: optionalText,
+  taxLines: z.array(taxLineSchema).default([]),
   total: optionalNumber,
+  totalPrinted: optionalNumber,
   paymentMethod: optionalText,
   confidence: optionalConfidence,
 });
@@ -105,6 +113,9 @@ const MONTHS: Record<string, number> = {
   noviembre: 11,
   diciembre: 12,
 };
+
+const round2 = (value: number) =>
+  Math.round((value + Number.EPSILON) * 100) / 100;
 
 function isoDate(year: number, month: number, day: number): string | null {
   if (!year || !month || !day) return null;
@@ -367,7 +378,7 @@ export class FinanceReceiptService {
                 'Eres un extractor de tickets y facturas de gastos de un restaurante mexicano.',
                 'Devuelve SOLO un objeto JSON válido, sin Markdown ni explicaciones.',
                 'Forma:',
-                '{"documentType":"receipt|invoice|ticket","merchantName":"...","rfc":"...","folio":"...","issuedAt":"YYYY-MM-DD","currency":"MXN","lines":[{"description":"...","quantity":1,"unit":"PZA|KG|G|L|ML","unitPrice":0,"lineTotal":0,"taxRate":0.16,"tax":0}],"subtotal":0,"discounts":0,"tax":0,"total":0,"paymentMethod":"CASH|CARD|TRANSFER|OTHER","confidence":0.9}',
+                '{"documentType":"receipt|invoice|ticket","merchantName":"...","rfc":"...","folio":"...","issuedAt":"YYYY-MM-DD","currency":"MXN","lines":[{"description":"...","quantity":1,"unit":"PZA|KG|G|L|ML","unitPrice":0,"lineTotal":0,"taxRate":0.16,"tax":0}],"subtotal":0,"subtotalPrinted":0,"discounts":0,"tax":0,"ivaPrinted":0,"iepsPrinted":0,"taxLabel":"IVA|IEPS|BOTH|NONE","taxLines":[{"label":"IVA","amount":0}],"total":0,"totalPrinted":0,"paymentMethod":"CASH|CARD|TRANSFER|OTHER","confidence":0.9}',
                 'El ticket puede ser una nota de venta o una factura. No inventes datos: usa null cuando no aparezcan.',
                 'issuedAt: usa solo la fecha de compra impresa. El formato es AAAA-MM-DD. Si dice "6 DE MAYO DEL 2022" o "06/05/22", issuedAt = "2022-05-06": año 2022, mes 05, día 06. El número antes de "DE" es el día; no uses el mes como día. Si ves "06/05/22", no pongas 2022-05-05.',
                 'issuedAtRaw: siempre incluye la fecha impresa literal, por ejemplo "06/05/22" o "6 DE MAYO DEL 2022". Si no hay fecha, usa null. No la conviertas; solo cópiala.',
@@ -375,6 +386,8 @@ export class FinanceReceiptService {
                 'total: usa el TOTAL impreso en el ticket, no la suma de las líneas. Si no aparece, usa la suma y baja confidence.',
                 'tax: es SOLO el IVA impreso. Busca la línea "IVA" y copia su importe. Si hay "IEPS", no lo sumes. Ejemplo exacto: "IVA 16.0% $ 33.62 $ 5.38" e "IEPS 8.0% $ 83.80 $ 6.70" => tax = 5.38, nunca 12.08. El IEPS no es IVA. Si no hay IVA impreso, tax = 0. No calcules 16%.',
                 'ivaPrinted: copia el importe de IVA impreso; si no hay, null. iepsPrinted: copia el importe de IEPS impreso; si no hay, null. tax debe ser igual a ivaPrinted cuando exista.',
+                'taxLines: copia SOLO las líneas de impuestos impresas, con su etiqueta exacta. Ejemplo: "IVA 16.0% $ 33.62 $ 5.38" e "IEPS 8.0% $ 83.80 $ 6.70" => taxLines [{"label":"IVA","amount":5.38},{"label":"IEPS","amount":6.70}]. Nunca pongas la suma en el IVA.',
+                'subtotalPrinted: copia el SUBTOTAL impreso; si no hay, null. totalPrinted: copia el TOTAL impreso; si no hay, null.',
                 'taxLabel: "IVA" si el ticket solo muestra IVA; "IEPS" si solo muestra IEPS; "BOTH" si muestra IVA e IEPS; "NONE" si no muestra impuestos. Si taxLabel es IEPS o NONE, tax = 0 e ivaPrinted = null. No pongas el IEPS en ivaPrinted.',
                 'subtotal: solo si el ticket imprime "SUBTOTAL". Si no aparece, omítelo; no pongas el total como subtotal.',
                 'Los importes son los del ticket; si el ticket ya incluye IVA, lineTotal es el importe pagado por la línea.',
@@ -413,12 +426,81 @@ export class FinanceReceiptService {
       const printedDate = parsePrintedDate(parsed.issuedAtRaw);
       if (printedDate) parsed.issuedAt = printedDate;
 
+      const ivaLine = parsed.taxLines.find(
+        (line) => /iva/i.test(line.label) && !/ieps/i.test(line.label),
+      );
+      const iepsLine = parsed.taxLines.find((line) =>
+        /ieps/i.test(line.label),
+      );
+
+      // Si el modelo devolvió líneas de impuestos, son la fuente de verdad:
+      // nunca arrastramos un ivaPrinted que incluya IEPS. El IVA y el IEPS se
+      // toman de su propia etiqueta y no se suman entre sí.
+      if (parsed.taxLines.length > 0) {
+        parsed.ivaPrinted = ivaLine?.amount;
+        parsed.iepsPrinted = iepsLine?.amount;
+      }
+
       const taxLabel = parsed.taxLabel?.trim().toUpperCase();
-      if (taxLabel === 'IEPS' || taxLabel === 'NONE') {
+      if (parsed.ivaPrinted !== undefined) {
+        // Hay una línea de IVA explícita: manda sobre la etiqueta global.
+        parsed.tax = parsed.ivaPrinted;
+      } else if (taxLabel === 'IEPS' || taxLabel === 'NONE') {
         parsed.tax = 0;
         parsed.ivaPrinted = undefined;
-      } else if (parsed.ivaPrinted !== undefined) {
-        parsed.tax = parsed.ivaPrinted;
+      } else if (parsed.taxLines.length > 0) {
+        parsed.tax = 0;
+      }
+
+      if (parsed.totalPrinted !== undefined) {
+        parsed.total = parsed.totalPrinted;
+      }
+
+      const total = parsed.total;
+      let tax = parsed.tax ?? 0;
+      const ieps = parsed.iepsPrinted ?? 0;
+      let subtotal = parsed.subtotalPrinted ?? parsed.subtotal;
+
+      // El modelo suele poner el total como subtotal. Si hay impuestos y ambos
+      // coinciden, el subtotal real es total − IVA − IEPS.
+      if (
+        subtotal === undefined ||
+        (total !== undefined &&
+          Math.abs(subtotal - total) < 0.01 &&
+          tax + ieps > 0)
+      ) {
+        if (total !== undefined) subtotal = total - tax - ieps;
+      }
+
+      if (subtotal !== undefined) parsed.subtotal = round2(subtotal);
+
+      // Si el modelo sumó IVA + IEPS dentro de `tax`, el subtotal + tax ya
+      // cuadra con el total y el IEPS quedaría contado dos veces. En ese caso
+      // el IVA real es tax − IEPS.
+      if (
+        parsed.taxLines.length === 0 &&
+        total !== undefined &&
+        parsed.subtotal !== undefined &&
+        ieps > 0 &&
+        Math.abs(parsed.subtotal + tax - total) < 0.05 &&
+        Math.abs(parsed.subtotal + tax + ieps - total) > 0.05
+      ) {
+        const corrected = round2(tax - ieps);
+        if (corrected >= 0) {
+          tax = corrected;
+          parsed.tax = corrected;
+        }
+      }
+
+      // Si subtotal + IVA + IEPS no cuadra con el total impreso, bajamos la
+      // confianza para que el formulario pida revisión.
+      if (
+        total !== undefined &&
+        parsed.subtotal !== undefined &&
+        tax + ieps > 0 &&
+        Math.abs(parsed.subtotal + tax + ieps - total) > 0.05
+      ) {
+        parsed.confidence = Math.min(parsed.confidence ?? 0.5, 0.5);
       }
 
       parsed.lines = parsed.lines.filter(
