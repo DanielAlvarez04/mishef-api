@@ -12,6 +12,7 @@ import {
   FinanceEntrySource,
   FinanceEntryStatus,
   FinancePaymentMethod,
+  PaymentMethod,
   Prisma,
   PurchaseStatus,
 } from '@prisma/client';
@@ -280,7 +281,11 @@ export class FinanceService {
       await this.assertAccount(scope.organizationId, dto.accountId);
     }
     if (dto.categoryId) {
-      await this.assertCategory(scope.organizationId, dto.categoryId);
+      const category = await this.assertCategory(
+        scope.organizationId,
+        dto.categoryId,
+      );
+      this.assertCategoryKind(category.group, dto.kind);
     }
     if (dto.supplierId) {
       await this.assertSupplier(scope.organizationId, dto.supplierId);
@@ -410,7 +415,11 @@ export class FinanceService {
       await this.assertAccount(scope.organizationId, dto.accountId);
     }
     if (dto.categoryId) {
-      await this.assertCategory(scope.organizationId, dto.categoryId);
+      const category = await this.assertCategory(
+        scope.organizationId,
+        dto.categoryId,
+      );
+      this.assertCategoryKind(category.group, entry.kind);
     }
     if (dto.supplierId) {
       await this.assertSupplier(scope.organizationId, dto.supplierId);
@@ -686,11 +695,40 @@ export class FinanceService {
       (sum, order) =>
         sum +
         order.payments
-          .filter((payment) => payment.method === 'CASH')
+          .filter((payment) => payment.method === PaymentMethod.CASH)
           .reduce((paymentSum, payment) => paymentSum + asNumber(payment.amount), 0),
       0,
     );
-    const bankSales = salesGross - cashSales;
+    const terminalSales = orders.reduce(
+      (sum, order) =>
+        sum +
+        order.payments
+          .filter(
+            (payment) =>
+              payment.method === PaymentMethod.CARD ||
+              payment.method === PaymentMethod.MERCADO_PAGO_POINT,
+          )
+          .reduce((paymentSum, payment) => paymentSum + asNumber(payment.amount), 0),
+      0,
+    );
+    const transferSales = orders.reduce(
+      (sum, order) =>
+        sum +
+        order.payments
+          .filter((payment) => payment.method === PaymentMethod.TRANSFER)
+          .reduce((paymentSum, payment) => paymentSum + asNumber(payment.amount), 0),
+      0,
+    );
+    const linkSales = orders.reduce(
+      (sum, order) =>
+        sum +
+        order.payments
+          .filter((payment) => payment.method === PaymentMethod.MERCADO_PAGO_LINK)
+          .reduce((paymentSum, payment) => paymentSum + asNumber(payment.amount), 0),
+      0,
+    );
+    const salesByPayment =
+      cashSales + terminalSales + transferSales + linkSales;
 
     const cogs = await this.theoreticalCogs(
       scope.organizationId,
@@ -751,7 +789,7 @@ export class FinanceService {
     const ivaCreditable = purchasesTax + expensesTax;
     const ivaPayable = salesTransferredTax - ivaCreditable;
 
-    const cashIn = cashSales + bankSales + otherIncomeCash;
+    const cashIn = salesByPayment + otherIncomeCash;
     const cashOut = expensesTotal + purchasesUnlinked;
     const cashNet = cashIn - cashOut;
     const utility =
@@ -776,7 +814,9 @@ export class FinanceService {
         tips: round2(tips),
         orders: orders.length,
         cash: round2(cashSales),
-        bank: round2(bankSales),
+        terminal: round2(terminalSales),
+        transfer: round2(transferSales),
+        mercadoPagoLink: round2(linkSales),
       },
       purchases: {
         total: round2(purchasesTotal),
@@ -807,11 +847,15 @@ export class FinanceService {
         in: round2(cashIn),
         out: round2(cashOut),
         net: round2(cashNet),
-        cashSales: round2(cashSales),
-        bankSales: round2(bankSales),
-        cashExpenses: round2(cashExpenses),
-        bankExpenses: round2(bankExpenses),
-        purchasesUnlinked: round2(purchasesUnlinked),
+        sales: {
+          cash: round2(cashSales),
+          terminal: round2(terminalSales),
+          transfer: round2(transferSales),
+          mercadoPagoLink: round2(linkSales),
+        },
+        otherIncome: round2(otherIncomeCash),
+        expenses: round2(expensesTotal),
+        purchases: round2(purchasesUnlinked),
       },
       iva: {
         transferred: round2(salesTransferredTax),
@@ -1363,6 +1407,30 @@ export class FinanceService {
       where: { id: categoryId, organizationId },
     });
     if (!category) throw new NotFoundException('Categoría no encontrada');
+    return category;
+  }
+
+  /**
+   * Un ingreso solo usa categorías del grupo REVENUE y un gasto no puede usar
+   * una categoría de ingresos.
+   */
+  private assertCategoryKind(
+    group: FinanceCategoryGroup,
+    kind: FinanceEntryKind,
+  ) {
+    const isRevenue = group === FinanceCategoryGroup.REVENUE;
+
+    if (kind === FinanceEntryKind.OTHER_INCOME && !isRevenue) {
+      throw new BadRequestException(
+        'Un ingreso debe usar una categoría del grupo Ingresos',
+      );
+    }
+
+    if (kind === FinanceEntryKind.EXPENSE && isRevenue) {
+      throw new BadRequestException(
+        'Un gasto no puede usar una categoría del grupo Ingresos',
+      );
+    }
   }
 
   private async assertSupplier(organizationId: string, supplierId: string) {
@@ -1432,6 +1500,12 @@ export class FinanceService {
       { name: 'Software y servicios', group: 'OPEX', costBehavior: 'FIXED', isDeductible: true, sortOrder: 45 },
       { name: 'Otros gastos', group: 'OTHER', costBehavior: 'MIXED', isDeductible: true, sortOrder: 90 },
       { name: 'Otros ingresos', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 100 },
+      { name: 'Eventos y catering', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 101 },
+      { name: 'Renta de espacio', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 102 },
+      { name: 'Patrocinios', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 103 },
+      { name: 'Intereses ganados', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 104 },
+      { name: 'Venta de activos', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 105 },
+      { name: 'Reembolsos y devoluciones', group: 'REVENUE', costBehavior: 'VARIABLE', isDeductible: false, sortOrder: 106 },
       { name: 'Impuestos', group: 'TAX', costBehavior: 'FIXED', isDeductible: false, sortOrder: 110 },
       { name: 'Intereses', group: 'FINANCING', costBehavior: 'FIXED', isDeductible: true, sortOrder: 120 },
       { name: 'Equipos', group: 'CAPEX', costBehavior: 'FIXED', isDeductible: true, sortOrder: 130 },

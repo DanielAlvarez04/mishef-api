@@ -367,9 +367,9 @@ async function main() {
     check('entradas de caja', near(cashFlow.in, expectedCashIn), money(cashFlow.in));
     check('salidas de caja', near(cashFlow.out, expectedCashOut), money(cashFlow.out));
     check('neto = entradas − salidas', near(cashFlow.net, expectedCashIn - expectedCashOut), money(cashFlow.net));
-    check('el desglose suma el neto', near(cashFlow.cashSales + cashFlow.bankSales + (expectedCashIn - total) - cashFlow.out, cashFlow.net));
-    check('gastos de caja y banco separados', near(cashFlow.cashExpenses, 1160) && near(cashFlow.bankExpenses, 2000), `${money(cashFlow.cashExpenses)} / ${money(cashFlow.bankExpenses)}`);
-    check('sin compras pendientes de enlazar', near(cashFlow.purchasesUnlinked, 0), money(cashFlow.purchasesUnlinked));
+    check('el desglose suma el neto', near(cashFlow.sales.cash + cashFlow.sales.terminal + cashFlow.sales.transfer + cashFlow.sales.mercadoPagoLink + cashFlow.otherIncome - cashFlow.out, cashFlow.net));
+    check('gastos pagados del periodo', near(cashFlow.expenses, 1160 + 2000), money(cashFlow.expenses));
+    check('sin compras pendientes de enlazar', near(cashFlow.purchases, 0), money(cashFlow.purchases));
 
     // -----------------------------------------------------------------------
     // f5-03: IVA
