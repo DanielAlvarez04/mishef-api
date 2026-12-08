@@ -39,6 +39,15 @@ interface DateRange {
   to: Date;
 }
 
+export interface CogsGapPart {
+  itemId: string;
+  itemName: string;
+  variantId: string | null;
+  variantName: string | null;
+  quantity: number;
+  reason: string;
+}
+
 export interface CogsGap {
   itemId: string;
   itemName: string;
@@ -46,6 +55,8 @@ export interface CogsGap {
   variantName: string | null;
   quantity: number;
   reason: string;
+  /** Componentes que impiden calcular el costo de un combo. */
+  missing: CogsGapPart[];
 }
 
 const round2 = (value: number) =>
@@ -993,6 +1004,7 @@ export class FinanceService {
                 },
                 variant: {
                   select: {
+                    name: true,
                     manualCost: true,
                     recipeFactor: true,
                     recipes: recipeSelect,
@@ -1051,7 +1063,7 @@ export class FinanceService {
         return {
           cost: result.cost * component.quantity,
           complete: true,
-          missing: [] as string[],
+          missing: [] as CogsGapPart[],
         };
       }
 
@@ -1065,16 +1077,27 @@ export class FinanceService {
         return {
           cost: manual * component.quantity,
           complete: true,
-          missing: [] as string[],
+          missing: [] as CogsGapPart[],
         };
       }
+
+      const reason = result?.missing.length
+        ? `Sin costo: ${[...new Set(result.missing)].join(', ')}`
+        : 'Sin receta ni costo manual';
 
       return {
         cost: 0,
         complete: false,
-        missing: result?.missing.length
-          ? result.missing
-          : [`${component.componentItem.name} sin receta ni costo`],
+        missing: [
+          {
+            itemId: component.componentItem.id,
+            itemName: component.componentItem.name,
+            variantId: component.componentVariantId,
+            variantName: component.variant?.name ?? null,
+            quantity: component.quantity,
+            reason,
+          },
+        ],
       };
     };
 
@@ -1082,93 +1105,137 @@ export class FinanceService {
     let incomplete = 0;
     const gapMap = new Map<
       string,
-      { gap: CogsGap; reasons: Set<string> }
+      {
+        gap: CogsGap;
+        reasons: Set<string>;
+        missing: Map<string, { part: CogsGapPart; reasons: Set<string> }>;
+      }
     >();
 
     for (const line of items) {
-      const recipe = recipeFor(
-        line.item.recipes as Recipe[],
-        line.itemVariantId,
-      );
-      const factor =
-        line.itemVariantId && recipe?.variantId === null
-          ? Number(line.variant?.recipeFactor ?? 1)
-          : 1;
-
       let cost = 0;
       let complete = false;
-      let missing: string[] = [];
+      let reason = 'Sin receta ni costo manual';
+      let missingParts: CogsGapPart[] = [];
 
-      if (recipe) {
-        const result = recipeCost(recipe, factor);
-        cost = result.cost;
-        complete = result.complete;
-        missing = result.missing;
-      }
+      if (line.item.isCombo) {
+        // El costo de un combo siempre sale de sus componentes. El costo
+        // manual, la receta propia, el precio y las promociones del combo no
+        // participan en el costo.
+        if (line.item.comboComponents.length === 0) {
+          reason = 'Combo sin componentes';
+          missingParts = [
+            {
+              itemId: line.item.id,
+              itemName: line.item.name,
+              variantId: line.itemVariantId,
+              variantName: line.variantName,
+              quantity: 1,
+              reason,
+            },
+          ];
+        } else {
+          let comboCost = 0;
+          let comboComplete = true;
+          const comboMissing: CogsGapPart[] = [];
 
-      if (!complete && line.item.isCombo) {
-        let comboCost = 0;
-        let comboComplete = true;
-        const comboMissing: string[] = [];
+          for (const component of line.item.comboComponents) {
+            const result = componentCost(component);
+            comboCost += result.cost;
+            if (!result.complete) {
+              comboComplete = false;
+              comboMissing.push(...result.missing);
+            }
+          }
 
-        for (const component of line.item.comboComponents) {
-          const result = componentCost(component);
-          comboCost += result.cost;
-          if (!result.complete) {
-            comboComplete = false;
-            comboMissing.push(...result.missing);
+          if (comboComplete) {
+            cost = comboCost;
+            complete = true;
+          } else {
+            reason = 'Componentes sin costo';
+            missingParts = comboMissing;
+          }
+        }
+      } else {
+        const recipe = recipeFor(
+          line.item.recipes as Recipe[],
+          line.itemVariantId,
+        );
+        const factor =
+          line.itemVariantId && recipe?.variantId === null
+            ? Number(line.variant?.recipeFactor ?? 1)
+            : 1;
+
+        if (recipe) {
+          const result = recipeCost(recipe, factor);
+          cost = result.cost;
+          complete = result.complete;
+          if (!complete) {
+            reason = result.missing.length
+              ? `Sin costo: ${[...new Set(result.missing)].join(', ')}`
+              : 'Receta incompleta';
           }
         }
 
-        if (comboComplete) {
-          cost = comboCost;
-          complete = true;
-          missing = [];
-        } else {
-          missing = comboMissing;
-        }
-      }
+        if (!complete) {
+          const manual = Number(
+            line.variant?.manualCost ?? line.item.manualCost ?? 0,
+          );
 
-      if (!complete) {
-        const manual = Number(
-          line.variant?.manualCost ?? line.item.manualCost ?? 0,
-        );
-
-        if (manual > 0) {
-          cost = manual;
-          complete = true;
-          missing = [];
+          if (manual > 0) {
+            cost = manual;
+            complete = true;
+            missingParts = [];
+          }
         }
       }
 
       if (!complete) {
         incomplete += line.quantity;
 
-        const reason = missing.length
-          ? `Sin costo: ${[...new Set(missing)].join(', ')}`
-          : recipe
-            ? 'Receta incompleta'
-            : line.item.isCombo
-              ? 'Combo sin costo'
-              : 'Sin receta ni costo manual';
-        const key = `${line.item.id}-${line.itemVariantId ?? 'base'}`;
-        const current = gapMap.get(key);
+        // Los componentes se cuentan por unidad de combo; al pasarlos al
+        // reporte los multiplicamos por las unidades vendidas.
+        missingParts = missingParts.map((part) => ({
+          ...part,
+          quantity: part.quantity * line.quantity,
+        }));
 
-        if (current) {
-          current.gap.quantity += line.quantity;
-          current.reasons.add(reason);
-        } else {
-          gapMap.set(key, {
+        const key = `${line.item.id}-${line.itemVariantId ?? 'base'}`;
+        let entry = gapMap.get(key);
+
+        if (!entry) {
+          entry = {
             gap: {
               itemId: line.item.id,
               itemName: line.item.name,
               variantId: line.itemVariantId,
               variantName: line.variantName,
-              quantity: line.quantity,
+              quantity: 0,
               reason,
+              missing: [],
             },
-            reasons: new Set([reason]),
-          });
+            reasons: new Set(),
+            missing: new Map(),
+          };
+          gapMap.set(key, entry);
+        }
+
+        entry.gap.quantity += line.quantity;
+        entry.reasons.add(reason);
+
+        for (const part of missingParts) {
+          const partKey = `${part.itemId}-${part.variantId ?? 'base'}`;
+          const current = entry.missing.get(partKey);
+
+          if (current) {
+            current.part.quantity += part.quantity;
+            current.reasons.add(part.reason);
+          } else {
+            entry.missing.set(partKey, {
+              part: { ...part },
+              reasons: new Set([part.reason]),
+            });
+          }
         }
 
         continue;
@@ -1178,9 +1245,13 @@ export class FinanceService {
     }
 
     const gaps = [...gapMap.values()]
-      .map(({ gap, reasons }) => ({
+      .map(({ gap, reasons, missing }) => ({
         ...gap,
         reason: [...reasons].join(' · '),
+        missing: [...missing.values()].map(({ part, reasons: partReasons }) => ({
+          ...part,
+          reason: [...partReasons].join(' · '),
+        })),
       }))
       .sort((left, right) => right.quantity - left.quantity);
 
