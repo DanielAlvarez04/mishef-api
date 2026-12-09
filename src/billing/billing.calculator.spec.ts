@@ -1,5 +1,11 @@
 import { BillingInterval } from '@prisma/client';
-import { addInterval, daysUntil, planAmountCents, quoteUpgrade } from './billing.calculator';
+import {
+  addInterval,
+  daysUntil,
+  planAmountCents,
+  quoteProratedDifference,
+  quoteUpgrade,
+} from './billing.calculator';
 
 const day = 24 * 60 * 60 * 1000;
 
@@ -80,5 +86,51 @@ describe('billing.calculator', () => {
     ).toBeGreaterThanOrEqual(1);
 
     expect(daysUntil(new Date('2026-11-20T12:00:00.000Z'), new Date('2026-11-17T12:00:00.000Z'))).toBe(3);
+  });
+
+  it('cobra solo la diferencia prorrateada sin mover el periodo', () => {
+    const now = new Date('2026-11-20T12:00:00.000Z');
+    const quote = quoteProratedDifference({
+      currentTotalCents: 49900,
+      targetTotalCents: 159800,
+      periodStart: new Date('2026-11-10T12:00:00.000Z'),
+      periodEnd: new Date('2026-12-10T12:00:00.000Z'),
+      now,
+    });
+
+    expect(quote.fraction).toBeCloseTo(2 / 3, 5);
+    expect(quote.creditCents).toBe(33267);
+    expect(quote.chargeCents).toBe(73266);
+    expect(quote.recurringAmountCents).toBe(159800);
+    expect(quote.daysRemaining).toBe(20);
+  });
+
+  it('cobra solo la sucursal adicional en Expansión', () => {
+    const now = new Date('2026-11-20T12:00:00.000Z');
+    const quote = quoteProratedDifference({
+      currentTotalCents: 159800,
+      targetTotalCents: 239700,
+      periodStart: new Date('2026-11-10T12:00:00.000Z'),
+      periodEnd: new Date('2026-12-10T12:00:00.000Z'),
+      now,
+    });
+
+    expect(quote.creditCents).toBe(106533);
+    expect(quote.chargeCents).toBe(53267);
+    expect(quote.recurringAmountCents).toBe(239700);
+  });
+
+  it('cobra el periodo completo cuando no hay periodo pagado', () => {
+    const quote = quoteProratedDifference({
+      currentTotalCents: 0,
+      targetTotalCents: 159800,
+      periodStart: null,
+      periodEnd: null,
+      now: new Date('2026-11-20T12:00:00.000Z'),
+    });
+
+    expect(quote.creditCents).toBe(0);
+    expect(quote.chargeCents).toBe(159800);
+    expect(quote.daysRemaining).toBe(0);
   });
 });

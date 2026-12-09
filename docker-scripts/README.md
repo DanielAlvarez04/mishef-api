@@ -15,6 +15,8 @@ node scripts/seed-demo-org.mjs
 node scripts/storage-recount.mjs
 node scripts/backfill-ticket-uids.mjs          # simulación de folios
 node scripts/backfill-ticket-uids.mjs --apply  # aplica folios
+node scripts/repair-migration-checksums.mjs          # diagnóstico de checksums
+node scripts/repair-migration-checksums.mjs --apply  # repara checksums
 ```
 
 Los scripts de desarrollo (migraciones de datos, optimización de imágenes,

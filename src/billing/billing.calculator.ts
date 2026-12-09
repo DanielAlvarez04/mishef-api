@@ -134,3 +134,64 @@ export function quoteUpgrade(params: {
 export function centsToAmount(cents: number): number {
   return Math.round(cents) / 100;
 }
+
+export interface ProratedChangeQuote {
+  /** Valor de lo que queda del plan actual, en centavos. */
+  creditCents: number;
+  /** Diferencia a cobrar hoy, en centavos. */
+  chargeCents: number;
+  /** Importe del próximo periodo completo. */
+  recurringAmountCents: number;
+  currentTotalCents: number;
+  targetTotalCents: number;
+  daysRemaining: number;
+  /** Proporción del periodo que queda (0 a 1). */
+  fraction: number;
+}
+
+/**
+ * Cobro prorrateado conservando el periodo actual.
+ *
+ * A diferencia de `quoteUpgrade`, no cobra un periodo nuevo completo: cobra
+ * solo la diferencia entre el valor restante del plan actual y el del nuevo
+ * entitlement. La fecha de renovación no se mueve.
+ */
+export function quoteProratedDifference(params: {
+  currentTotalCents: number;
+  targetTotalCents: number;
+  periodStart: Date | null;
+  periodEnd: Date | null;
+  now?: Date;
+}): ProratedChangeQuote {
+  const now = params.now ?? new Date();
+  const start = params.periodStart;
+  const end = params.periodEnd;
+
+  if (!start || !end || end <= now || end <= start) {
+    return {
+      creditCents: 0,
+      chargeCents: params.targetTotalCents,
+      recurringAmountCents: params.targetTotalCents,
+      currentTotalCents: params.currentTotalCents,
+      targetTotalCents: params.targetTotalCents,
+      daysRemaining: 0,
+      fraction: 0,
+    };
+  }
+
+  const totalMs = end.getTime() - start.getTime();
+  const remainingMs = end.getTime() - now.getTime();
+  const fraction = Math.min(1, Math.max(0, remainingMs / totalMs));
+  const creditCents = Math.round(params.currentTotalCents * fraction);
+  const targetRemainingCents = Math.round(params.targetTotalCents * fraction);
+
+  return {
+    creditCents,
+    chargeCents: Math.max(0, targetRemainingCents - creditCents),
+    recurringAmountCents: params.targetTotalCents,
+    currentTotalCents: params.currentTotalCents,
+    targetTotalCents: params.targetTotalCents,
+    daysRemaining: daysUntil(end, now),
+    fraction,
+  };
+}

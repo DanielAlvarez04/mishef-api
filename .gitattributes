@@ -1,0 +1,6 @@
+# Prisma hashea los bytes crudos de cada migración. Estas dos se editaron
+# después de aplicarse y en Windows se estaban sirviendo con CRLF, lo que
+# cambiaba el checksum. Se fijan a LF para que el archivo sea idéntico en
+# Windows, Linux y el contenedor de producción.
+prisma/migrations/20261123005609_purchases_tickets_supervisor/migration.sql text eol=lf
+prisma/migrations/20261123140000_category_color/migration.sql text eol=lf

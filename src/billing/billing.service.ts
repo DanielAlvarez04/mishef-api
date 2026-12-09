@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -12,13 +13,18 @@ import {
 import { ConfigService } from '@nestjs/config';
 import {
   BillingInterval,
+  BranchCreditStatus,
   OrganizationSubscription,
   Plan,
   PlanChange,
   PlanChangeStatus,
   Prisma,
   Role,
+  SubscriptionCheckoutMode,
   SubscriptionProvider,
+  SubscriptionPurchase,
+  SubscriptionPurchaseKind,
+  SubscriptionPurchaseStatus,
   SubscriptionStatus,
 } from '@prisma/client';
 
@@ -28,7 +34,9 @@ import {
   BillingClient,
   BillingProviderError,
   MpAuthorizedPayment,
+  MpPayment,
   MpPreapproval,
+  MpPreference,
   isTransientBillingError,
 } from './billing.client';
 import {
@@ -36,11 +44,14 @@ import {
   centsToAmount,
   daysUntil,
   planAmountCents,
+  quoteProratedDifference,
   quoteUpgrade,
   UpgradeQuote,
 } from './billing.calculator';
 import {
+  BranchCheckoutDto,
   ChangePlanDto,
+  ConfirmPurchaseDto,
   CreatePlanDto,
   ManualSubscriptionDto,
   PlatformOrganizationsQueryDto,
@@ -50,6 +61,8 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GRACE_DAYS = 5;
+/** Una compra pendiente sin pagar deja de mostrarse/reutilizarse tras 24 h. */
+const PURCHASE_PENDING_TTL_MS = 24 * 60 * 60 * 1000;
 /** Primera conciliación tras arrancar: deja pasar el pico de inicio. */
 const RECONCILE_INITIAL_DELAY_MS = 2 * 60 * 1000;
 /** Respaldo del webhook: concilia suscripciones cada 6 horas. */
@@ -85,6 +98,31 @@ export interface BillingUsage {
   storageBytes: number;
 }
 
+interface EntitlementQuote {
+  subscription: OrganizationSubscription & { plan: Plan };
+  fromPlan: Plan;
+  toPlan: Plan;
+  kind: SubscriptionPurchaseKind;
+  checkoutMode: SubscriptionCheckoutMode;
+  interval: BillingInterval;
+  fromQuantity: number;
+  toQuantity: number;
+  creditCents: number;
+  chargeCents: number;
+  recurringAmountCents: number;
+  periodStart: Date | null;
+  periodEnd: Date | null;
+  daysRemaining: number;
+  currentTotalCents: number;
+}
+
+export interface BranchCreditView {
+  id: string;
+  status: BranchCreditStatus;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
 export interface SubscriptionView {
   id: string;
   status: SubscriptionStatus;
@@ -104,16 +142,54 @@ export interface SubscriptionView {
   creditBalanceCents: number;
   plan: PlanView;
   usage: BillingUsage;
+  branchCredits: BranchCreditView[];
+  pendingPurchase: SubscriptionPurchaseView | null;
   daysLeft: number;
   canWrite: boolean;
   isLegacy: boolean;
   nextChargeAt: string | null;
 }
 
+export interface EntitlementQuoteView {
+  kind: SubscriptionPurchaseKind;
+  checkoutMode: SubscriptionCheckoutMode;
+  fromPlan: PlanView;
+  toPlan: PlanView;
+  interval: BillingInterval;
+  fromQuantity: number;
+  toQuantity: number;
+  creditCents: number;
+  chargeCents: number;
+  recurringAmountCents: number;
+  periodStart: string | null;
+  periodEnd: string | null;
+  daysRemaining: number;
+  currentTotalCents: number;
+}
+
+export interface SubscriptionPurchaseView extends EntitlementQuoteView {
+  id: string;
+  status: SubscriptionPurchaseStatus;
+  initPoint: string | null;
+  applied: boolean;
+  createdAt: string;
+}
+
+export interface PurchaseCheckoutView {
+  purchaseId: string;
+  initPoint: string | null;
+  preapprovalId: string | null;
+  applied: boolean;
+  quote: EntitlementQuoteView;
+}
+
 export interface UpgradeQuoteView extends UpgradeQuote {
   currentPlan: PlanView;
   targetPlan: PlanView;
   currentTotalCents: number;
+  checkoutMode: SubscriptionCheckoutMode;
+  /** Compra creada para este cambio, si aplica. */
+  purchaseId?: string;
 }
 
 export interface PlatformOrganizationRow {
@@ -400,11 +476,14 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
   async getSubscription(organizationId: string): Promise<SubscriptionView> {
     await this.ensureSubscription(organizationId);
+    await this.expireBranchCredits(organizationId);
 
     const subscription = await this.prisma.organizationSubscription.findUniqueOrThrow({
       where: { organizationId },
       include: { plan: true },
     });
+
+    const extras = await this.subscriptionExtras(organizationId);
 
     if (
       subscription.status === SubscriptionStatus.TRIALING &&
@@ -436,11 +515,15 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         }),
       ]);
 
-      return this.toSubscriptionView(updated, {
-        branches,
-        users,
-        storageBytes: Number(organization.storageBytes ?? 0n),
-      });
+      return this.toSubscriptionView(
+        updated,
+        {
+          branches,
+          users,
+          storageBytes: Number(organization.storageBytes ?? 0n),
+        },
+        extras,
+      );
     }
 
     const [branches, users, organization] = await Promise.all([
@@ -454,11 +537,27 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       }),
     ]);
 
-    return this.toSubscriptionView(subscription, {
-      branches,
-      users,
-      storageBytes: Number(organization.storageBytes ?? 0n),
+    return this.toSubscriptionView(
+      subscription,
+      {
+        branches,
+        users,
+        storageBytes: Number(organization.storageBytes ?? 0n),
+      },
+      extras,
+    );
+  }
+
+  async getBranchQuote(
+    organizationId: string,
+    interval?: BillingInterval,
+  ): Promise<EntitlementQuoteView> {
+    const quote = await this.buildEntitlementQuote(organizationId, {
+      intent: 'add-branch',
+      interval,
     });
+
+    return this.toEntitlementQuoteView(quote);
   }
 
   async getUpgradeQuote(
@@ -466,39 +565,259 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     planCode: string,
     interval: BillingInterval,
   ): Promise<UpgradeQuoteView> {
-    const { subscription, targetPlan, activeBranches } =
-      await this.loadChangeContext(organizationId, planCode);
-
-    const currentTotalCents = planAmountCents(
-      subscription.plan,
-      subscription.interval,
-      subscription.quantity,
-    );
-    const quote = quoteUpgrade({
-      current: {
-        interval: subscription.interval,
-        quantity: subscription.quantity,
-        unitAmount: subscription.unitAmount,
-        currentPeriodStart: subscription.currentPeriodStart,
-        currentPeriodEnd: subscription.currentPeriodEnd,
-      },
-      targetPlan,
-      targetInterval: interval,
-      activeBranches,
+    const quote = await this.buildEntitlementQuote(organizationId, {
+      intent: 'plan-change',
+      targetPlanCode: planCode,
+      interval,
     });
 
-    if (quote.targetAmountCents <= currentTotalCents) {
+    return this.toUpgradeQuoteView(quote);
+  }
+
+  private async buildEntitlementQuote(
+    organizationId: string,
+    params: {
+      intent: 'add-branch' | 'plan-change';
+      targetPlanCode?: string;
+      interval?: BillingInterval;
+    },
+  ): Promise<EntitlementQuote> {
+    await this.expireBranchCredits(organizationId);
+
+    const subscription = await this.prisma.organizationSubscription.findUnique({
+      where: { organizationId },
+      include: { plan: true },
+    });
+
+    if (!subscription) {
+      throw new NotFoundException('Suscripción no encontrada');
+    }
+
+    if (subscription.status === SubscriptionStatus.PAUSED) {
+      throw new BadRequestException(
+        'Reactiva la suscripción antes de hacer cambios.',
+      );
+    }
+
+    if (subscription.status === SubscriptionStatus.PAST_DUE) {
+      throw new BadRequestException(
+        'Regulariza el pago pendiente antes de hacer cambios.',
+      );
+    }
+
+    const activeBranches = await this.prisma.branch.count({
+      where: { organizationId, isActive: true },
+    });
+    const fromQuantity = Math.max(1, subscription.quantity);
+    const interval = params.interval ?? subscription.interval;
+
+    let toPlan: Plan;
+    let toQuantity: number;
+    let kind: SubscriptionPurchaseKind;
+
+    if (params.intent === 'add-branch') {
+      if (activeBranches < fromQuantity) {
+        throw new BadRequestException(
+          'Ya tienes un cupo pagado disponible. Crea la sucursal desde Configuración.',
+        );
+      }
+
+      toQuantity = Math.max(fromQuantity, activeBranches) + 1;
+
+      if (subscription.plan.code === 'legacy') {
+        toPlan = subscription.plan;
+      } else if (
+        subscription.plan.perBranch &&
+        (subscription.plan.maxBranches === null ||
+          subscription.plan.maxBranches >= toQuantity)
+      ) {
+        toPlan = subscription.plan;
+      } else {
+        const candidates = await this.prisma.plan.findMany({
+          where: { isActive: true, isPublic: true, perBranch: true },
+          orderBy: [{ sortOrder: 'asc' }, { priceMonthly: 'asc' }],
+        });
+        const match = candidates.find(
+          (plan) =>
+            plan.maxBranches === null || plan.maxBranches >= toQuantity,
+        );
+
+        if (!match) {
+          throw new BadRequestException(
+            'No hay un plan disponible para esa cantidad de sucursales.',
+          );
+        }
+
+        toPlan = match;
+      }
+
+      kind =
+        toPlan.id === subscription.planId
+          ? SubscriptionPurchaseKind.ADD_BRANCH
+          : SubscriptionPurchaseKind.PLAN_AND_BRANCH;
+    } else {
+      const targetPlan = params.targetPlanCode
+        ? await this.prisma.plan.findUnique({
+            where: { code: params.targetPlanCode },
+          })
+        : null;
+
+      if (!targetPlan || !targetPlan.isActive) {
+        throw new NotFoundException('Plan no encontrado o inactivo');
+      }
+
+      if (targetPlan.id === subscription.planId) {
+        throw new BadRequestException('Ya tienes ese plan');
+      }
+
+      toPlan = targetPlan;
+      toQuantity = fromQuantity;
+      kind = SubscriptionPurchaseKind.PLAN_CHANGE;
+
+      if (toPlan.maxBranches !== null && toQuantity > toPlan.maxBranches) {
+        throw new BadRequestException(
+          `El plan ${toPlan.name} permite hasta ${toPlan.maxBranches} sucursal(es).`,
+        );
+      }
+    }
+
+    const checkoutMode = this.resolveCheckoutMode(
+      subscription,
+      toPlan,
+      interval,
+    );
+    const currentTotalCents =
+      Math.round(Number(subscription.unitAmount) * 100) *
+      Math.max(1, fromQuantity);
+    const targetTotalCents = planAmountCents(toPlan, interval, toQuantity);
+
+    if (
+      kind === SubscriptionPurchaseKind.PLAN_CHANGE &&
+      targetTotalCents <= currentTotalCents
+    ) {
       throw new BadRequestException(
         'Para cambiar a un plan menor, espera al final del periodo actual.',
       );
     }
 
+    if (checkoutMode === SubscriptionCheckoutMode.ONE_TIME) {
+      const prorated = quoteProratedDifference({
+        currentTotalCents,
+        targetTotalCents,
+        periodStart: subscription.currentPeriodStart,
+        periodEnd: subscription.currentPeriodEnd,
+      });
+
+      if (prorated.chargeCents <= 0) {
+        throw new BadRequestException(
+          'No hay una diferencia por cobrar para este cambio.',
+        );
+      }
+
+      return {
+        subscription,
+        fromPlan: subscription.plan,
+        toPlan,
+        kind,
+        checkoutMode,
+        interval,
+        fromQuantity,
+        toQuantity,
+        creditCents: prorated.creditCents,
+        chargeCents: prorated.chargeCents,
+        recurringAmountCents: prorated.recurringAmountCents,
+        periodStart: subscription.currentPeriodStart,
+        periodEnd: subscription.currentPeriodEnd,
+        daysRemaining: prorated.daysRemaining,
+        currentTotalCents,
+      };
+    }
+
+    if (checkoutMode === SubscriptionCheckoutMode.NEW_PREAPPROVAL) {
+      const upgraded = quoteUpgrade({
+        current: {
+          interval: subscription.interval,
+          quantity: fromQuantity,
+          unitAmount: subscription.unitAmount,
+          currentPeriodStart: subscription.currentPeriodStart,
+          currentPeriodEnd: subscription.currentPeriodEnd,
+        },
+        targetPlan: toPlan,
+        targetInterval: interval,
+        activeBranches: toQuantity,
+      });
+
+      return {
+        subscription,
+        fromPlan: subscription.plan,
+        toPlan,
+        kind,
+        checkoutMode,
+        interval,
+        fromQuantity,
+        toQuantity,
+        creditCents: upgraded.creditCents,
+        chargeCents: upgraded.amountDueCents,
+        recurringAmountCents: upgraded.targetAmountCents,
+        periodStart: upgraded.newPeriodStart,
+        periodEnd: upgraded.newPeriodEnd,
+        daysRemaining: upgraded.daysRemaining,
+        currentTotalCents,
+      };
+    }
+
+    const start = subscription.currentPeriodStart ?? new Date();
+    const end =
+      subscription.currentPeriodEnd ?? addInterval(start, interval);
+
     return {
-      ...quote,
-      currentPlan: toPlanView(subscription.plan),
-      targetPlan: toPlanView(targetPlan),
+      subscription,
+      fromPlan: subscription.plan,
+      toPlan,
+      kind,
+      checkoutMode,
+      interval,
+      fromQuantity,
+      toQuantity,
+      creditCents: 0,
+      chargeCents: 0,
+      recurringAmountCents: targetTotalCents,
+      periodStart: start,
+      periodEnd: end,
+      daysRemaining: daysUntil(end),
       currentTotalCents,
     };
+  }
+
+  private resolveCheckoutMode(
+    subscription: OrganizationSubscription & { plan: Plan },
+    toPlan: Plan,
+    interval: BillingInterval,
+  ): SubscriptionCheckoutMode {
+    const isFree =
+      Number(toPlan.priceMonthly) === 0 && Number(toPlan.priceYearly) === 0;
+
+    if (
+      subscription.provider === SubscriptionProvider.MANUAL ||
+      !subscription.providerPreapprovalId ||
+      isFree
+    ) {
+      return SubscriptionCheckoutMode.MANUAL;
+    }
+
+    if (
+      subscription.status === SubscriptionStatus.TRIALING ||
+      subscription.status === SubscriptionStatus.EXPIRED ||
+      subscription.status === SubscriptionStatus.CANCELED
+    ) {
+      return SubscriptionCheckoutMode.NEW_PREAPPROVAL;
+    }
+
+    if (interval !== subscription.interval) {
+      return SubscriptionCheckoutMode.NEW_PREAPPROVAL;
+    }
+
+    return SubscriptionCheckoutMode.ONE_TIME;
   }
 
   async subscribe(
@@ -562,6 +881,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
               subscription.interval,
               subscription.quantity,
             ),
+            checkoutMode: SubscriptionCheckoutMode.NEW_PREAPPROVAL,
           },
         };
       }
@@ -648,8 +968,21 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         currentPlan: toPlanView(subscription.plan),
         targetPlan: toPlanView(targetPlan),
         currentTotalCents,
+        checkoutMode: SubscriptionCheckoutMode.NEW_PREAPPROVAL,
       },
     };
+  }
+
+  async startBranchCheckout(
+    organizationId: string,
+    dto: BranchCheckoutDto,
+  ): Promise<PurchaseCheckoutView> {
+    const quote = await this.buildEntitlementQuote(organizationId, {
+      intent: 'add-branch',
+      interval: dto.interval,
+    });
+
+    return this.startPurchase(quote, dto.payerEmail);
   }
 
   async changePlan(
@@ -660,93 +993,338 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     preapprovalId: string | null;
     quote: UpgradeQuoteView;
     applied: boolean;
+    purchaseId: string;
   }> {
-    const quote = await this.getUpgradeQuote(
-      organizationId,
-      dto.planCode,
-      dto.interval,
-    );
-    const subscription = await this.prisma.organizationSubscription.findUniqueOrThrow({
-      where: { organizationId },
-      include: { plan: true },
+    const quote = await this.buildEntitlementQuote(organizationId, {
+      intent: 'plan-change',
+      targetPlanCode: dto.planCode,
+      interval: dto.interval,
     });
-    const targetPlan = await this.prisma.plan.findUniqueOrThrow({
-      where: { code: dto.planCode },
+    const checkout = await this.startPurchase(quote);
+
+    return {
+      initPoint: checkout.initPoint,
+      preapprovalId: checkout.preapprovalId,
+      quote: this.toUpgradeQuoteView(quote),
+      applied: checkout.applied,
+      purchaseId: checkout.purchaseId,
+    };
+  }
+
+  async getPurchase(
+    organizationId: string,
+    purchaseId: string,
+  ): Promise<SubscriptionPurchaseView> {
+    const purchase = await this.prisma.subscriptionPurchase.findFirst({
+      where: { id: purchaseId, organizationId },
+      include: { fromPlan: true, toPlan: true },
     });
 
-    if (quote.amountDueCents <= 0) {
-      throw new BadRequestException(
-        'El crédito cubre el cambio; contacta a soporte para aplicarlo.',
-      );
+    if (!purchase) {
+      throw new NotFoundException('Compra no encontrada');
     }
 
-    const reusable = await this.findReusableChange(
-      subscription.id,
-      targetPlan.id,
-      dto.interval,
-    );
+    return this.toPurchaseView(purchase);
+  }
 
-    if (reusable) {
-      const initPoint = await this.resumeChangeCheckout(reusable);
+  async confirmPurchase(
+    organizationId: string,
+    purchaseId: string,
+    dto: ConfirmPurchaseDto = {},
+  ): Promise<SubscriptionPurchaseView> {
+    const purchase = await this.prisma.subscriptionPurchase.findFirst({
+      where: { id: purchaseId, organizationId },
+      include: { fromPlan: true, toPlan: true },
+    });
 
-      if (initPoint) {
-        return {
-          initPoint,
-          preapprovalId: reusable.providerPreapprovalId,
-          quote,
-          applied: false,
-        };
+    if (!purchase) {
+      throw new NotFoundException('Compra no encontrada');
+    }
+
+    if (purchase.status !== SubscriptionPurchaseStatus.APPLIED) {
+      if (purchase.checkoutMode === SubscriptionCheckoutMode.NEW_PREAPPROVAL) {
+        await this.sync(organizationId);
+      } else if (purchase.checkoutMode === SubscriptionCheckoutMode.ONE_TIME) {
+        const payment = await this.findPurchasePayment(purchase, dto.paymentId);
+
+        if (payment) {
+          await this.applyCheckoutPayment(payment);
+        }
+      }
+    }
+
+    const updated = await this.prisma.subscriptionPurchase.findUniqueOrThrow({
+      where: { id: purchase.id },
+      include: { fromPlan: true, toPlan: true },
+    });
+
+    return this.toPurchaseView(updated);
+  }
+
+  async cancelPurchase(
+    organizationId: string,
+    purchaseId: string,
+  ): Promise<SubscriptionPurchaseView> {
+    const purchase = await this.prisma.subscriptionPurchase.findFirst({
+      where: { id: purchaseId, organizationId },
+      include: { fromPlan: true, toPlan: true },
+    });
+
+    if (!purchase) {
+      throw new NotFoundException('Compra no encontrada');
+    }
+
+    if (purchase.status === SubscriptionPurchaseStatus.APPLIED) {
+      throw new ConflictException('La compra ya se aplicó');
+    }
+
+    if (purchase.providerPreapprovalId) {
+      await this.client
+        .cancelPreapproval(purchase.providerPreapprovalId)
+        .catch((error) =>
+          this.logger.warn(
+            `No se pudo cancelar la preapproval ${purchase.providerPreapprovalId}: ${
+              (error as Error).message
+            }`,
+          ),
+        );
+    }
+
+    const canceled = await this.prisma.subscriptionPurchase.update({
+      where: { id: purchase.id },
+      data: { status: SubscriptionPurchaseStatus.CANCELED },
+      include: { fromPlan: true, toPlan: true },
+    });
+
+    return this.toPurchaseView(canceled);
+  }
+
+  private async startPurchase(
+    quote: EntitlementQuote,
+    payerEmailInput?: string,
+  ): Promise<PurchaseCheckoutView> {
+    const subscription = quote.subscription;
+    const pending = await this.prisma.subscriptionPurchase.findFirst({
+      where: {
+        subscriptionId: subscription.id,
+        status: SubscriptionPurchaseStatus.PENDING,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (pending) {
+      if (pending.createdAt.getTime() < Date.now() - PURCHASE_PENDING_TTL_MS) {
+        if (pending.providerPreapprovalId) {
+          await this.client
+            .cancelPreapproval(pending.providerPreapprovalId)
+            .catch(() => undefined);
+        }
+
+        await this.prisma.subscriptionPurchase.update({
+          where: { id: pending.id },
+          data: { status: SubscriptionPurchaseStatus.CANCELED },
+        });
+      } else {
+        const sameTarget =
+          pending.toPlanId === quote.toPlan.id &&
+          pending.interval === quote.interval &&
+          pending.toQuantity === quote.toQuantity &&
+          pending.kind === quote.kind;
+
+        if (!sameTarget) {
+          throw new ConflictException(
+            'Tienes un pago pendiente con otro plan o cantidad. Termínalo o cancélalo antes de continuar.',
+          );
+        }
+
+        const initPoint = await this.resumePurchaseCheckout(pending);
+
+        if (initPoint) {
+          return {
+            purchaseId: pending.id,
+            initPoint,
+            preapprovalId: pending.providerPreapprovalId,
+            applied: false,
+            quote: this.toEntitlementQuoteView(quote),
+          };
+        }
+
+        await this.prisma.subscriptionPurchase.update({
+          where: { id: pending.id },
+          data: { status: SubscriptionPurchaseStatus.CANCELED },
+        });
       }
     }
 
     const payerEmail =
-      subscription.payerEmail ?? (await this.billingEmail(organizationId));
+      payerEmailInput?.trim() ||
+      subscription.payerEmail ||
+      (await this.billingEmail(subscription.organizationId)) ||
+      null;
 
-    if (!payerEmail) {
+    if (quote.checkoutMode !== SubscriptionCheckoutMode.MANUAL && !payerEmail) {
       throw new BadRequestException(
-        'Agrega un correo de facturación antes de cambiar de plan.',
+        'Agrega un correo de facturación antes de continuar.',
       );
     }
 
-    await this.cancelPendingChanges(subscription.id);
-
-    const change = await this.prisma.planChange.create({
+    const purchase = await this.prisma.subscriptionPurchase.create({
       data: {
+        organizationId: subscription.organizationId,
         subscriptionId: subscription.id,
-        fromPlanId: subscription.planId,
-        toPlanId: targetPlan.id,
-        interval: dto.interval,
-        quantity: quote.quantity,
+        kind: quote.kind,
+        checkoutMode: quote.checkoutMode,
+        fromPlanId: quote.fromPlan.id,
+        toPlanId: quote.toPlan.id,
+        interval: quote.interval,
+        fromQuantity: quote.fromQuantity,
+        toQuantity: quote.toQuantity,
         creditCents: quote.creditCents,
-        amountDueCents: quote.amountDueCents,
-        previousPreapprovalId: subscription.providerPreapprovalId,
-        status: PlanChangeStatus.PENDING,
-        effectiveAt: quote.newPeriodStart,
+        chargeCents: quote.chargeCents,
+        recurringAmountCents: quote.recurringAmountCents,
+        periodStart: quote.periodStart,
+        periodEnd: quote.periodEnd,
+        payerEmail,
+        status: SubscriptionPurchaseStatus.PENDING,
       },
     });
 
-    const preapproval = await this.createPreapproval({
-      organizationId,
-      plan: targetPlan,
-      interval: dto.interval,
-      amountCents: quote.amountDueCents,
-      payerEmail,
-      startAt: quote.newPeriodStart,
-      metadata: { kind: 'change_plan', planChangeId: change.id },
-      idempotencyKey: change.id,
-    });
+    if (quote.checkoutMode === SubscriptionCheckoutMode.MANUAL) {
+      await this.applyManualPurchase(purchase.id);
 
-    await this.prisma.planChange.update({
-      where: { id: change.id },
-      data: { providerPreapprovalId: preapproval.id },
+      return {
+        purchaseId: purchase.id,
+        initPoint: null,
+        preapprovalId: null,
+        applied: true,
+        quote: this.toEntitlementQuoteView(quote),
+      };
+    }
+
+    if (quote.checkoutMode === SubscriptionCheckoutMode.ONE_TIME) {
+      const preference = await this.createOneTimePreference(
+        purchase,
+        quote,
+        payerEmail!,
+      );
+      const initPoint = this.preferenceInitPoint(preference);
+
+      await this.prisma.subscriptionPurchase.update({
+        where: { id: purchase.id },
+        data: {
+          providerPreferenceId: preference.id,
+          providerInitPoint: initPoint,
+        },
+      });
+
+      await this.prisma.$transaction([
+        this.prisma.organizationSubscription.update({
+          where: { id: subscription.id },
+          data: { payerEmail },
+        }),
+        this.prisma.organization.update({
+          where: { id: subscription.organizationId },
+          data: { billingEmail: payerEmail },
+        }),
+      ]);
+
+      return {
+        purchaseId: purchase.id,
+        initPoint,
+        preapprovalId: null,
+        applied: false,
+        quote: this.toEntitlementQuoteView(quote),
+      };
+    }
+
+    const preapproval = await this.createPreapproval({
+      organizationId: subscription.organizationId,
+      plan: quote.toPlan,
+      interval: quote.interval,
+      amountCents: quote.chargeCents,
+      payerEmail: payerEmail!,
+      startAt: quote.periodStart ?? new Date(),
+      reason: `Mishef ${quote.toPlan.name} · ${quote.toQuantity} sucursal(es)`,
+      backUrl: `${this.webOrigin()}/billing?purchaseId=${purchase.id}&checkout=success${
+        quote.kind === SubscriptionPurchaseKind.PLAN_CHANGE
+          ? ''
+          : '&intent=add-branch'
+      }`,
+      metadata: { kind: 'purchase', purchaseId: purchase.id },
+      idempotencyKey: purchase.id,
     });
+    const initPoint = this.initPoint(preapproval);
+
+    await this.prisma.$transaction([
+      this.prisma.subscriptionPurchase.update({
+        where: { id: purchase.id },
+        data: {
+          providerPreapprovalId: preapproval.id,
+          providerInitPoint: initPoint,
+        },
+      }),
+      this.prisma.organizationSubscription.update({
+        where: { id: subscription.id },
+        data: {
+          payerEmail,
+          provider: SubscriptionProvider.MERCADO_PAGO,
+        },
+      }),
+      this.prisma.organization.update({
+        where: { id: subscription.organizationId },
+        data: { billingEmail: payerEmail },
+      }),
+    ]);
 
     return {
-      initPoint: this.initPoint(preapproval),
+      purchaseId: purchase.id,
+      initPoint,
       preapprovalId: preapproval.id,
-      quote,
       applied: false,
+      quote: this.toEntitlementQuoteView(quote),
     };
+  }
+
+  private async resumePurchaseCheckout(
+    purchase: SubscriptionPurchase,
+  ): Promise<string | null> {
+    if (purchase.checkoutMode === SubscriptionCheckoutMode.ONE_TIME) {
+      return purchase.providerInitPoint;
+    }
+
+    if (
+      purchase.checkoutMode !== SubscriptionCheckoutMode.NEW_PREAPPROVAL ||
+      !purchase.providerPreapprovalId
+    ) {
+      return null;
+    }
+
+    const preapproval = await this.client.getPreapproval(
+      purchase.providerPreapprovalId,
+    );
+
+    if (preapproval.status === 'pending') {
+      return this.initPoint(preapproval);
+    }
+
+    if (preapproval.status === 'authorized') {
+      // La tarjeta ya se autorizó; el primer cobro puede estar en proceso.
+      // Se manda a la pantalla de confirmación, que consulta el pago.
+      return `${this.webOrigin()}/billing?purchaseId=${purchase.id}&checkout=success`;
+    }
+
+    if (
+      preapproval.status === 'canceled' ||
+      preapproval.status === 'cancelled' ||
+      preapproval.status === 'rejected'
+    ) {
+      await this.prisma.subscriptionPurchase.update({
+        where: { id: purchase.id },
+        data: { status: SubscriptionPurchaseStatus.CANCELED },
+      });
+    }
+
+    return null;
   }
 
   async cancel(organizationId: string): Promise<SubscriptionView> {
@@ -861,6 +1439,13 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
                 },
               },
             },
+            {
+              purchases: {
+                some: {
+                  status: SubscriptionPurchaseStatus.PENDING,
+                },
+              },
+            },
           ],
         },
         select: { organizationId: true },
@@ -896,6 +1481,19 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
     if (!subscription) throw new NotFoundException('Suscripción no encontrada');
 
+    const pendingPurchase = await this.prisma.subscriptionPurchase.findFirst({
+      where: {
+        subscriptionId: subscription.id,
+        status: SubscriptionPurchaseStatus.PENDING,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (pendingPurchase?.checkoutMode === SubscriptionCheckoutMode.ONE_TIME) {
+      await this.confirmPurchase(organizationId, pendingPurchase.id);
+      return this.getSubscription(organizationId);
+    }
+
     const pendingChange = await this.prisma.planChange.findFirst({
       where: {
         subscriptionId: subscription.id,
@@ -906,6 +1504,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     });
 
     const preapprovalId =
+      pendingPurchase?.providerPreapprovalId ??
       pendingChange?.providerPreapprovalId ??
       subscription.providerPreapprovalId;
 
@@ -927,8 +1526,10 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         const paidAt = paymentTime(payment);
 
         // Un cobro viejo descubierto tarde no debe retroceder el periodo
-        // actual ni reabrir una gracia ya consumida.
+        // actual ni reabrir una gracia ya consumida. El primer cobro de una
+        // compra pendiente sí se procesa aunque el periodo local sea anterior.
         if (
+          !pendingPurchase &&
           subscription.currentPeriodStart &&
           paidAt > 0 &&
           paidAt < subscription.currentPeriodStart.getTime()
@@ -973,8 +1574,9 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   /**
    * Ajusta la cantidad de sucursales de un plan por sucursal.
    *
-   * Se llama al crear/desactivar una sucursal. Si la suscripción ya tiene
-   * cobro automático, el siguiente cargo usará el nuevo total.
+   * Solo baja la cantidad (al desactivar una sucursal). Nunca la sube: comprar
+   * una sucursal nueva siempre pasa por `SubscriptionPurchase` y un crédito.
+   * Se llama al crear/desactivar una sucursal.
    */
   async refreshQuantity(organizationId: string): Promise<void> {
     const subscription = await this.prisma.organizationSubscription.findUnique({
@@ -984,12 +1586,22 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
     if (!subscription || !subscription.plan.perBranch) return;
 
-    const branches = await this.prisma.branch.count({
-      where: { organizationId, isActive: true },
-    });
-    const quantity = Math.max(1, branches);
+    const now = new Date();
+    const [branches, availableCredits] = await Promise.all([
+      this.prisma.branch.count({
+        where: { organizationId, isActive: true },
+      }),
+      this.prisma.branchCredit.count({
+        where: {
+          organizationId,
+          status: BranchCreditStatus.AVAILABLE,
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+      }),
+    ]);
+    const quantity = Math.max(1, branches + availableCredits);
 
-    if (quantity === subscription.quantity) return;
+    if (quantity >= subscription.quantity) return;
 
     await this.prisma.organizationSubscription.update({
       where: { id: subscription.id },
@@ -1007,20 +1619,11 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         quantity,
       );
 
-      await this.client
-        .updatePreapproval(subscription.providerPreapprovalId, {
-          auto_recurring: {
-            transaction_amount: centsToAmount(amount),
-            currency_id: subscription.plan.currency,
-          },
-        })
-        .catch((error) =>
-          this.logger.warn(
-            `No se pudo ajustar el cobro por sucursal: ${
-              (error as Error).message
-            }`,
-          ),
-        );
+      await this.syncPreapprovalAmount(
+        subscription.providerPreapprovalId,
+        amount,
+        subscription.plan.currency,
+      );
     }
   }
 
@@ -1092,6 +1695,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         'subscription_preapproval',
         'subscription_authorized_payment',
         'subscription_preapproval_plan',
+        'payment',
       ].includes(topic)
     ) {
       return { ok: true, ignored: `topic_${topic}` };
@@ -1118,6 +1722,9 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       } else if (topic === 'subscription_authorized_payment') {
         const payment = await this.client.getAuthorizedPayment(dataId);
         await this.applyAuthorizedPayment(payment);
+      } else if (topic === 'payment') {
+        const payment = await this.client.getPayment(dataId);
+        await this.applyCheckoutPayment(payment);
       }
 
       await this.markEvent(event.id, null);
@@ -1371,33 +1978,6 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   // Internos
   // --------------------------------------------------------------------------
 
-  private async loadChangeContext(organizationId: string, planCode: string) {
-    const subscription = await this.prisma.organizationSubscription.findUnique({
-      where: { organizationId },
-      include: { plan: true },
-    });
-
-    if (!subscription) throw new NotFoundException('Suscripción no encontrada');
-
-    const targetPlan = await this.prisma.plan.findUnique({
-      where: { code: planCode },
-    });
-
-    if (!targetPlan || !targetPlan.isActive) {
-      throw new NotFoundException('Plan no encontrado o inactivo');
-    }
-
-    if (targetPlan.id === subscription.planId) {
-      throw new BadRequestException('Ya tienes ese plan');
-    }
-
-    const activeBranches = await this.prisma.branch.count({
-      where: { organizationId, isActive: true },
-    });
-
-    return { subscription, targetPlan, activeBranches };
-  }
-
   private async createPreapproval(params: {
     organizationId: string;
     plan: Plan;
@@ -1407,6 +1987,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     startAt: Date;
     metadata: Record<string, unknown>;
     idempotencyKey: string;
+    reason?: string;
+    backUrl?: string;
   }) {
     if (!this.client.isConfigured) {
       throw new ServiceUnavailableException(
@@ -1414,11 +1996,10 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    const webOrigin = (
-      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
-    ).replace(/\/$/, '');
     const backUrl =
-      this.config.get<string>('MP_BILLING_BACK_URL') ?? `${webOrigin}/billing`;
+      params.backUrl ??
+      this.config.get<string>('MP_BILLING_BACK_URL') ??
+      `${this.webOrigin()}/billing`;
     const notificationUrl = this.billingNotificationUrl();
     const startAt =
       params.startAt.getTime() > Date.now() + 60_000
@@ -1427,7 +2008,7 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
 
     return this.client.createPreapproval(
       {
-        reason: `Mishef ${params.plan.name}`,
+        reason: params.reason ?? `Mishef ${params.plan.name}`,
         external_reference: params.organizationId,
         payer_email: params.payerEmail,
         back_url: backUrl,
@@ -1444,6 +2025,144 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       },
       params.idempotencyKey,
     );
+  }
+
+  private async createOneTimePreference(
+    purchase: SubscriptionPurchase,
+    quote: EntitlementQuote,
+    payerEmail: string,
+  ): Promise<MpPreference> {
+    if (!this.client.isConfigured) {
+      throw new ServiceUnavailableException(
+        'La facturación con Mercado Pago no está configurada',
+      );
+    }
+
+    const webOrigin = this.webOrigin();
+    const intentQuery =
+      quote.kind === SubscriptionPurchaseKind.PLAN_CHANGE
+        ? ''
+        : '&intent=add-branch';
+    const backUrl = `${webOrigin}/billing?purchaseId=${purchase.id}${intentQuery}`;
+    const title =
+      quote.kind === SubscriptionPurchaseKind.ADD_BRANCH
+        ? `Sucursal adicional — ${quote.toPlan.name}`
+        : quote.kind === SubscriptionPurchaseKind.PLAN_AND_BRANCH
+          ? `Plan ${quote.toPlan.name} + sucursal`
+          : `Cambio a ${quote.toPlan.name}`;
+    const description =
+      quote.fromQuantity === quote.toQuantity
+        ? `${quote.toQuantity} sucursal(es) · ${
+            quote.interval === BillingInterval.YEAR ? 'anual' : 'mensual'
+          }`
+        : `${quote.fromQuantity} → ${quote.toQuantity} sucursal(es) · ${
+            quote.interval === BillingInterval.YEAR ? 'anual' : 'mensual'
+          }`;
+
+    return this.client.createPreference(
+      {
+        items: [
+          {
+            id: purchase.id,
+            title,
+            description,
+            quantity: 1,
+            currency_id: quote.toPlan.currency,
+            unit_price: centsToAmount(quote.chargeCents),
+          },
+        ],
+        payer: { email: payerEmail },
+        external_reference: purchase.id,
+        notification_url: this.billingNotificationUrl(),
+        back_urls: {
+          success: `${backUrl}&checkout=success`,
+          pending: `${backUrl}&checkout=pending`,
+          failure: `${backUrl}&checkout=failure`,
+        },
+        auto_return: 'approved',
+        binary_mode: true,
+        payment_methods: {
+          installments: 1,
+          excluded_payment_types: [
+            { id: 'ticket' },
+            { id: 'atm' },
+            { id: 'bank_transfer' },
+          ],
+        },
+        metadata: {
+          purchaseId: purchase.id,
+          organizationId: purchase.organizationId,
+        },
+      },
+      purchase.id,
+    );
+  }
+
+  private webOrigin(): string {
+    return (
+      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
+    ).replace(/\/$/, '');
+  }
+
+  private preferenceInitPoint(preference: MpPreference): string {    const point = this.client.isTestMode
+      ? preference.sandbox_init_point ?? preference.init_point
+      : preference.init_point;
+
+    if (!point) {
+      throw new ServiceUnavailableException(
+        'Mercado Pago no devolvió un link de pago para la compra',
+      );
+    }
+
+    return point;
+  }
+
+  private async findPurchasePayment(
+    purchase: SubscriptionPurchase,
+    paymentId?: string,
+  ): Promise<MpPayment | null> {
+    if (paymentId?.trim()) {
+      try {
+        return await this.client.getPayment(paymentId.trim());
+      } catch (error) {
+        if (error instanceof BillingProviderError && error.status === 404) {
+          return null;
+        }
+
+        throw error;
+      }
+    }
+
+    const result = await this.client.searchPayments({
+      externalReference: purchase.id,
+    });
+
+    return (
+      result.results.find((payment) => payment.status === 'approved') ??
+      result.results[0] ??
+      null
+    );
+  }
+
+  private async syncPreapprovalAmount(
+    preapprovalId: string,
+    amountCents: number,
+    currency: string,
+  ): Promise<void> {
+    await this.client
+      .updatePreapproval(preapprovalId, {
+        auto_recurring: {
+          transaction_amount: centsToAmount(amountCents),
+          currency_id: currency,
+        },
+      })
+      .catch((error) =>
+        this.logger.warn(
+          `No se pudo actualizar el importe de la preapproval ${preapprovalId}: ${
+            (error as Error).message
+          }`,
+        ),
+      );
   }
 
   /**
@@ -1614,10 +2333,32 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       include: { subscription: true, toPlan: true },
       orderBy: { createdAt: 'desc' },
     });
+    const pendingPurchase = await this.prisma.subscriptionPurchase.findFirst({
+      where: {
+        providerPreapprovalId: preapproval.id,
+        status: SubscriptionPurchaseStatus.PENDING,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
 
-    if (preapproval.status === 'authorized' && pendingChange) {
+    if (
+      preapproval.status === 'authorized' &&
+      (pendingChange || pendingPurchase)
+    ) {
       // El plan se aplica cuando el primer pago de la suscripción queda
       // aprobado, no solo cuando se autoriza la tarjeta.
+      return;
+    }
+
+    if (
+      (preapproval.status === 'canceled' ||
+        preapproval.status === 'cancelled') &&
+      pendingPurchase
+    ) {
+      await this.prisma.subscriptionPurchase.update({
+        where: { id: pendingPurchase.id },
+        data: { status: SubscriptionPurchaseStatus.CANCELED },
+      });
       return;
     }
 
@@ -1637,7 +2378,12 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       where: {
         OR: [
           { providerPreapprovalId: preapproval.id },
-          { organizationId: orgId },
+          ...(pendingChange
+            ? [{ id: pendingChange.subscriptionId }]
+            : []),
+          ...(pendingPurchase
+            ? [{ id: pendingPurchase.subscriptionId }]
+            : []),
         ],
       },
     });
@@ -1678,6 +2424,271 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       where: { id: subscription.id },
       data,
     });
+  }
+
+  private async applyManualPurchase(purchaseId: string) {
+    const purchase = await this.prisma.subscriptionPurchase.findUniqueOrThrow({
+      where: { id: purchaseId },
+      include: { toPlan: true },
+    });
+    const subscription = await this.prisma.organizationSubscription.findUniqueOrThrow({
+      where: { id: purchase.subscriptionId },
+    });
+    const start =
+      purchase.periodStart ?? subscription.currentPeriodStart ?? new Date();
+    const end =
+      purchase.periodEnd ??
+      subscription.currentPeriodEnd ??
+      addInterval(start, purchase.interval);
+
+    await this.applyPurchaseActivation(purchase, {
+      periodStart: start,
+      periodEnd: end,
+      providerPaymentId: null,
+      amountCents: 0,
+      paymentKind: 'MANUAL',
+      updatePeriod: false,
+      provider: subscription.provider,
+      preapprovalId: null,
+    });
+  }
+
+  private async applyPurchaseActivation(
+    purchase: SubscriptionPurchase & { toPlan: Plan },
+    options: {
+      periodStart: Date;
+      periodEnd: Date;
+      providerPaymentId: string | null;
+      amountCents: number;
+      paymentKind: string;
+      updatePeriod: boolean;
+      provider: SubscriptionProvider;
+      preapprovalId: string | null;
+    },
+  ) {
+    const now = new Date();
+    let previousPreapprovalId: string | null = null;
+
+    await this.prisma.$transaction(async (tx) => {
+      const subscription = await tx.organizationSubscription.findUniqueOrThrow({
+        where: { id: purchase.subscriptionId },
+      });
+      previousPreapprovalId = subscription.providerPreapprovalId;
+
+      const unitAmount =
+        purchase.interval === BillingInterval.YEAR
+          ? purchase.toPlan.priceYearly
+          : purchase.toPlan.priceMonthly;
+
+      await tx.organizationSubscription.update({
+        where: { id: subscription.id },
+        data: {
+          planId: purchase.toPlanId,
+          interval: purchase.interval,
+          quantity: purchase.toQuantity,
+          unitAmount,
+          currency: purchase.toPlan.currency,
+          status: SubscriptionStatus.ACTIVE,
+          provider: options.provider,
+          ...(options.preapprovalId
+            ? { providerPreapprovalId: options.preapprovalId }
+            : {}),
+          ...(options.updatePeriod || !subscription.currentPeriodStart
+            ? { currentPeriodStart: options.periodStart }
+            : {}),
+          ...(options.updatePeriod || !subscription.currentPeriodEnd
+            ? { currentPeriodEnd: options.periodEnd }
+            : {}),
+          trialEndsAt: null,
+          graceEndsAt: null,
+          canceledAt: null,
+          pausedAt: null,
+          lastSyncedAt: now,
+        },
+      });
+
+      await tx.subscriptionPurchase.update({
+        where: { id: purchase.id },
+        data: {
+          status: SubscriptionPurchaseStatus.APPLIED,
+          appliedAt: now,
+          providerPaymentId: options.providerPaymentId,
+          ...(options.preapprovalId
+            ? { providerPreapprovalId: options.preapprovalId }
+            : {}),
+        },
+      });
+
+      if (purchase.kind !== SubscriptionPurchaseKind.PLAN_CHANGE) {
+        await tx.branchCredit.upsert({
+          where: { purchaseId: purchase.id },
+          create: {
+            organizationId: purchase.organizationId,
+            purchaseId: purchase.id,
+            status: BranchCreditStatus.AVAILABLE,
+            expiresAt: options.periodEnd,
+          },
+          update: {},
+        });
+      }
+
+      if (options.providerPaymentId) {
+        await tx.subscriptionPayment.upsert({
+          where: { providerPaymentId: options.providerPaymentId },
+          create: {
+            subscriptionId: purchase.subscriptionId,
+            organizationId: purchase.organizationId,
+            kind: options.paymentKind,
+            status: 'approved',
+            amountCents: options.amountCents,
+            currency: purchase.toPlan.currency,
+            providerPaymentId: options.providerPaymentId,
+            periodStart: options.periodStart,
+            periodEnd: options.periodEnd,
+            paidAt: now,
+          },
+          update: {
+            kind: options.paymentKind,
+            status: 'approved',
+            amountCents: options.amountCents,
+            periodStart: options.periodStart,
+            periodEnd: options.periodEnd,
+            paidAt: now,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          organizationId: purchase.organizationId,
+          userId: null,
+          action: 'SUBSCRIPTION_PURCHASED',
+          entity: 'SubscriptionPurchase',
+          entityId: purchase.id,
+          newValues: {
+            kind: purchase.kind,
+            plan: purchase.toPlan.code,
+            quantity: purchase.toQuantity,
+            chargeCents: purchase.chargeCents,
+            recurringAmountCents: purchase.recurringAmountCents,
+          },
+        },
+      });
+    });
+
+    const preapprovalId = options.preapprovalId ?? previousPreapprovalId;
+
+    if (preapprovalId) {
+      await this.syncPreapprovalAmount(
+        preapprovalId,
+        purchase.recurringAmountCents,
+        purchase.toPlan.currency,
+      );
+    }
+
+    if (
+      previousPreapprovalId &&
+      options.preapprovalId &&
+      previousPreapprovalId !== options.preapprovalId
+    ) {
+      await this.client
+        .cancelPreapproval(previousPreapprovalId)
+        .catch((error) =>
+          this.logger.warn(
+            `No se pudo cancelar el cobro anterior: ${
+              (error as Error).message
+            }`,
+          ),
+        );
+    }
+  }
+
+  private async applyCheckoutPayment(payment: MpPayment) {
+    const purchaseId =
+      typeof payment.external_reference === 'string'
+        ? payment.external_reference
+        : '';
+
+    if (!purchaseId) return;
+
+    const purchase = await this.prisma.subscriptionPurchase.findUnique({
+      where: { id: purchaseId },
+      include: { toPlan: true },
+    });
+
+    if (
+      !purchase ||
+      purchase.checkoutMode !== SubscriptionCheckoutMode.ONE_TIME
+    ) {
+      return;
+    }
+
+    if (purchase.status === SubscriptionPurchaseStatus.APPLIED) return;
+
+    if (purchase.status === SubscriptionPurchaseStatus.CANCELED) {
+      this.logger.warn(
+        `Pago aprobado para una compra cancelada ${purchase.id}; requiere revisión manual`,
+      );
+      return;
+    }
+
+    const status = payment.status ?? '';
+    const approved = status === 'approved';
+    const failed = [
+      'rejected',
+      'cancelled',
+      'canceled',
+      'refunded',
+      'charged_back',
+    ].includes(status);
+
+    if (approved) {
+      const amountCents = Math.round(
+        Number(payment.transaction_amount ?? 0) * 100,
+      );
+
+      if (amountCents !== purchase.chargeCents) {
+        this.logger.warn(
+          `Pago ${payment.id} con importe ${amountCents} no coincide con la compra ${purchase.id} (${purchase.chargeCents})`,
+        );
+        return;
+      }
+
+      const start = purchase.periodStart ?? new Date();
+      const end = purchase.periodEnd ?? addInterval(start, purchase.interval);
+
+      await this.applyPurchaseActivation(purchase, {
+        periodStart: start,
+        periodEnd: end,
+        providerPaymentId: payment.id ? String(payment.id) : null,
+        amountCents,
+        paymentKind:
+          purchase.kind === SubscriptionPurchaseKind.ADD_BRANCH
+            ? 'BRANCH_PURCHASE'
+            : purchase.kind === SubscriptionPurchaseKind.PLAN_AND_BRANCH
+              ? 'PLAN_AND_BRANCH'
+              : 'PLAN_CHANGE',
+        updatePeriod: false,
+        provider: SubscriptionProvider.MERCADO_PAGO,
+        preapprovalId: null,
+      });
+      return;
+    }
+
+    if (failed) {
+      await this.prisma.subscriptionPurchase
+        .update({
+          where: { id: purchase.id },
+          data: { status: SubscriptionPurchaseStatus.FAILED },
+        })
+        .catch((error) =>
+          this.logger.warn(
+            `No se pudo marcar la compra ${purchase.id} como fallida: ${
+              (error as Error).message
+            }`,
+          ),
+        );
+    }
   }
 
   private async applyPlanChange(change: PlanChange & { toPlan: Plan }) {
@@ -1744,10 +2755,31 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     const preapprovalId = payment.preapproval_id;
     if (!preapprovalId) return;
 
+    if (payment.id !== undefined) {
+      const appliedPurchase = await this.prisma.subscriptionPurchase.findFirst({
+        where: {
+          providerPaymentId: String(payment.id),
+          status: SubscriptionPurchaseStatus.APPLIED,
+        },
+        select: { id: true },
+      });
+
+      if (appliedPurchase) return;
+    }
+
     const pendingChange = await this.prisma.planChange.findFirst({
       where: {
         providerPreapprovalId: preapprovalId,
         status: PlanChangeStatus.PENDING,
+      },
+      include: { toPlan: true },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const pendingPurchase = await this.prisma.subscriptionPurchase.findFirst({
+      where: {
+        providerPreapprovalId: preapprovalId,
+        status: SubscriptionPurchaseStatus.PENDING,
       },
       include: { toPlan: true },
       orderBy: { createdAt: 'desc' },
@@ -1760,6 +2792,9 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
           ...(pendingChange
             ? [{ id: pendingChange.subscriptionId }]
             : []),
+          ...(pendingPurchase
+            ? [{ id: pendingPurchase.subscriptionId }]
+            : []),
         ],
       },
       include: { plan: true },
@@ -1770,7 +2805,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
     const { approved, rejected, status } = authorizedPaymentState(payment);
 
     const now = new Date();
-    const interval = pendingChange?.interval ?? subscription.interval;
+    const interval =
+      pendingPurchase?.interval ?? pendingChange?.interval ?? subscription.interval;
     const periodStart = payment.debit_date
       ? new Date(payment.debit_date)
       : payment.date_created
@@ -1778,6 +2814,35 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
         : now;
     const periodEnd = addInterval(periodStart, interval);
     const amountCents = Math.round(Number(payment.transaction_amount ?? 0) * 100);
+
+    if (pendingPurchase) {
+      if (approved) {
+        await this.applyPurchaseActivation(pendingPurchase, {
+          periodStart,
+          periodEnd,
+          providerPaymentId:
+            payment.id !== undefined ? String(payment.id) : null,
+          amountCents,
+          paymentKind:
+            pendingPurchase.kind === SubscriptionPurchaseKind.ADD_BRANCH
+              ? 'BRANCH_PURCHASE'
+              : pendingPurchase.kind ===
+                  SubscriptionPurchaseKind.PLAN_AND_BRANCH
+                ? 'PLAN_AND_BRANCH'
+                : 'PLAN_CHANGE',
+          updatePeriod: true,
+          provider: SubscriptionProvider.MERCADO_PAGO,
+          preapprovalId,
+        });
+      } else if (rejected) {
+        await this.prisma.subscriptionPurchase.update({
+          where: { id: pendingPurchase.id },
+          data: { status: SubscriptionPurchaseStatus.FAILED },
+        });
+      }
+
+      return;
+    }
 
     if (approved && pendingChange) {
       await this.applyPlanChange(pendingChange);
@@ -1869,6 +2934,10 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
   private toSubscriptionView(
     subscription: OrganizationSubscription & { plan: Plan },
     usage: BillingUsage,
+    extras: {
+      branchCredits: BranchCreditView[];
+      pendingPurchase: SubscriptionPurchaseView | null;
+    },
   ): SubscriptionView {
     const daysLeft =
       subscription.status === SubscriptionStatus.TRIALING
@@ -1896,6 +2965,8 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
       creditBalanceCents: subscription.creditBalanceCents,
       plan: toPlanView(subscription.plan),
       usage,
+      branchCredits: extras.branchCredits,
+      pendingPurchase: extras.pendingPurchase,
       daysLeft,
       canWrite: canWrite(subscription),
       isLegacy: subscription.plan.code === 'legacy',
@@ -1904,6 +2975,184 @@ export class BillingService implements OnModuleInit, OnModuleDestroy {
           ? subscription.trialEndsAt?.toISOString() ?? null
           : subscription.currentPeriodEnd?.toISOString() ?? null,
     };
+  }
+
+  private toEntitlementQuoteView(quote: EntitlementQuote): EntitlementQuoteView {
+    return {
+      kind: quote.kind,
+      checkoutMode: quote.checkoutMode,
+      fromPlan: toPlanView(quote.fromPlan),
+      toPlan: toPlanView(quote.toPlan),
+      interval: quote.interval,
+      fromQuantity: quote.fromQuantity,
+      toQuantity: quote.toQuantity,
+      creditCents: quote.creditCents,
+      chargeCents: quote.chargeCents,
+      recurringAmountCents: quote.recurringAmountCents,
+      periodStart: quote.periodStart?.toISOString() ?? null,
+      periodEnd: quote.periodEnd?.toISOString() ?? null,
+      daysRemaining: quote.daysRemaining,
+      currentTotalCents: quote.currentTotalCents,
+    };
+  }
+
+  private toUpgradeQuoteView(quote: EntitlementQuote): UpgradeQuoteView {
+    const now = new Date();
+
+    return {
+      creditCents: quote.creditCents,
+      amountDueCents: quote.chargeCents,
+      carryOverCents: 0,
+      targetAmountCents: quote.recurringAmountCents,
+      quantity: quote.toQuantity,
+      daysRemaining: quote.daysRemaining,
+      newPeriodStart: quote.periodStart ?? now,
+      newPeriodEnd: quote.periodEnd ?? addInterval(now, quote.interval),
+      currentPlan: toPlanView(quote.fromPlan),
+      targetPlan: toPlanView(quote.toPlan),
+      currentTotalCents: quote.currentTotalCents,
+      checkoutMode: quote.checkoutMode,
+    };
+  }
+
+  private toPurchaseView(
+    purchase: SubscriptionPurchase & { fromPlan: Plan; toPlan: Plan },
+  ): SubscriptionPurchaseView {
+    return {
+      ...this.toEntitlementQuoteView({
+        subscription: {} as OrganizationSubscription & { plan: Plan },
+        fromPlan: purchase.fromPlan,
+        toPlan: purchase.toPlan,
+        kind: purchase.kind,
+        checkoutMode: purchase.checkoutMode,
+        interval: purchase.interval,
+        fromQuantity: purchase.fromQuantity,
+        toQuantity: purchase.toQuantity,
+        creditCents: purchase.creditCents,
+        chargeCents: purchase.chargeCents,
+        recurringAmountCents: purchase.recurringAmountCents,
+        periodStart: purchase.periodStart,
+        periodEnd: purchase.periodEnd,
+        daysRemaining: purchase.periodEnd
+          ? daysUntil(purchase.periodEnd)
+          : 0,
+        currentTotalCents: 0,
+      }),
+      id: purchase.id,
+      status: purchase.status,
+      initPoint: purchase.providerInitPoint,
+      applied: purchase.status === SubscriptionPurchaseStatus.APPLIED,
+      createdAt: purchase.createdAt.toISOString(),
+    };
+  }
+
+  private toBranchCreditView(credit: {
+    id: string;
+    status: BranchCreditStatus;
+    expiresAt: Date | null;
+    createdAt: Date;
+  }): BranchCreditView {
+    return {
+      id: credit.id,
+      status: credit.status,
+      expiresAt: credit.expiresAt?.toISOString() ?? null,
+      createdAt: credit.createdAt.toISOString(),
+    };
+  }
+
+  private async subscriptionExtras(organizationId: string): Promise<{
+    branchCredits: BranchCreditView[];
+    pendingPurchase: SubscriptionPurchaseView | null;
+  }> {
+    const now = new Date();
+    const [credits, pending] = await Promise.all([
+      this.prisma.branchCredit.findMany({
+        where: {
+          organizationId,
+          status: BranchCreditStatus.AVAILABLE,
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.subscriptionPurchase.findFirst({
+        where: {
+          organizationId,
+          status: SubscriptionPurchaseStatus.PENDING,
+          createdAt: { gte: new Date(Date.now() - PURCHASE_PENDING_TTL_MS) },
+        },
+        include: { fromPlan: true, toPlan: true },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    return {
+      branchCredits: credits.map((credit) => this.toBranchCreditView(credit)),
+      pendingPurchase: pending ? this.toPurchaseView(pending) : null,
+    };
+  }
+
+  private async expireBranchCredits(organizationId: string): Promise<void> {
+    const now = new Date();
+    const expired = await this.prisma.branchCredit.findMany({
+      where: {
+        organizationId,
+        status: BranchCreditStatus.AVAILABLE,
+        expiresAt: { lte: now },
+      },
+      select: { id: true },
+    });
+
+    if (expired.length === 0) return;
+
+    await this.prisma.branchCredit.updateMany({
+      where: {
+        id: { in: expired.map((credit) => credit.id) },
+        status: BranchCreditStatus.AVAILABLE,
+      },
+      data: { status: BranchCreditStatus.EXPIRED },
+    });
+
+    const subscription = await this.prisma.organizationSubscription.findUnique({
+      where: { organizationId },
+      include: { plan: true },
+    });
+
+    if (!subscription || !subscription.plan.perBranch) return;
+
+    const [active, available] = await Promise.all([
+      this.prisma.branch.count({
+        where: { organizationId, isActive: true },
+      }),
+      this.prisma.branchCredit.count({
+        where: {
+          organizationId,
+          status: BranchCreditStatus.AVAILABLE,
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+      }),
+    ]);
+    const quantity = Math.max(1, active + available);
+
+    if (quantity === subscription.quantity) return;
+
+    await this.prisma.organizationSubscription.update({
+      where: { id: subscription.id },
+      data: { quantity },
+    });
+
+    if (subscription.providerPreapprovalId) {
+      const amount = planAmountCents(
+        subscription.plan,
+        subscription.interval,
+        quantity,
+      );
+
+      await this.syncPreapprovalAmount(
+        subscription.providerPreapprovalId,
+        amount,
+        subscription.plan.currency,
+      );
+    }
   }
 
   private async billingEmail(organizationId: string): Promise<string | null> {

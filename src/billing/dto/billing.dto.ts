@@ -138,6 +138,24 @@ export class ChangePlanDto {
   interval!: BillingInterval;
 }
 
+export class BranchCheckoutDto {
+  @IsOptional()
+  @IsEnum(BillingInterval)
+  interval?: BillingInterval;
+
+  @IsOptional()
+  @IsEmail()
+  @MaxLength(200)
+  payerEmail?: string;
+}
+
+export class ConfirmPurchaseDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  paymentId?: string;
+}
+
 export class ManualSubscriptionDto {
   @IsOptional()
   @IsString()

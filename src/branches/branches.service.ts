@@ -5,7 +5,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
-import { TablePickerView } from '@prisma/client';
+import { BranchCreditStatus, Prisma, TablePickerView } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { isEmptyPatch } from '../common/patch';
@@ -72,9 +72,8 @@ export class BranchesService {
       throw new ConflictException('Ya existe una sucursal con ese nombre');
     }
 
-    await this.assertWithinLimit(orgId);
-
     const branch = await this.prisma.$transaction(async (tx) => {
+      const slot = await this.resolveBranchSlot(tx, orgId);
       const created = await tx.branch.create({
         data: {
           organizationId: orgId,
@@ -84,6 +83,10 @@ export class BranchesService {
           defaultTipPercent: dto.defaultTipPercent ?? 0,
         },
       });
+
+      if (slot.creditId) {
+        await this.consumeBranchCredit(tx, slot.creditId, created.id);
+      }
 
       // La primera sucursal no significa "tengo varias": el flag se activa
       // recién con la segunda. La intención del onboarding y la realidad de la
@@ -149,10 +152,6 @@ export class BranchesService {
     }
 
     if (dto.isActive !== undefined && dto.isActive !== branch.isActive) {
-      if (dto.isActive && !branch.isActive) {
-        await this.assertWithinLimit(orgId, branch.id);
-      }
-
       if (!dto.isActive && branch.isActive) {
         await this.assertCanDeactivate(orgId, branch);
       }
@@ -178,9 +177,24 @@ export class BranchesService {
       return this.serialize(branch);
     }
 
-    const updated = await this.prisma.branch.update({
-      where: { id: branch.id },
-      data,
+    const updated = await this.prisma.$transaction(async (tx) => {
+      let creditId: string | null = null;
+
+      if (data.isActive === true) {
+        const slot = await this.resolveBranchSlot(tx, orgId, branch.id);
+        creditId = slot.creditId;
+      }
+
+      const row = await tx.branch.update({
+        where: { id: branch.id },
+        data,
+      });
+
+      if (creditId) {
+        await this.consumeBranchCredit(tx, creditId, branch.id);
+      }
+
+      return row;
     });
 
     await this.refreshBilling(orgId);
@@ -256,31 +270,93 @@ export class BranchesService {
     }
   }
 
-  private async assertWithinLimit(organizationId: string, exceptId?: string) {
-    if (!this.prisma.organizationSubscription) {
-      return;
-    }
-
+  /**
+   * Determina si una sucursal nueva/reactivada necesita consumir un crédito
+   * pagado. No consume nada: eso se hace en la misma transacción después de
+   * crear o activar la sucursal.
+   */
+  private async resolveBranchSlot(
+    tx: Prisma.TransactionClient,
+    organizationId: string,
+    exceptId?: string,
+  ): Promise<{ creditId: string | null }> {
     const [active, subscription] = await Promise.all([
-      this.prisma.branch.count({
+      tx.branch.count({
         where: {
           organizationId,
           isActive: true,
           ...(exceptId ? { id: { not: exceptId } } : {}),
         },
       }),
-      this.prisma.organizationSubscription.findUnique({
+      tx.organizationSubscription.findUnique({
         where: { organizationId },
         include: { plan: true },
       }),
     ]);
 
-    const max =
-      subscription?.plan.maxBranches ?? BRANCH_LIMITS.maxActiveBranches;
+    if (!subscription) {
+      if (active >= BRANCH_LIMITS.maxActiveBranches) {
+        throw new BadRequestException(
+          `Puedes tener hasta ${BRANCH_LIMITS.maxActiveBranches} sucursales activas.`,
+        );
+      }
+
+      return { creditId: null };
+    }
+
+    if (subscription.plan.perBranch) {
+      const now = new Date();
+      const credit = await tx.branchCredit.findFirst({
+        where: {
+          organizationId,
+          status: BranchCreditStatus.AVAILABLE,
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true },
+      });
+
+      if (credit) {
+        return { creditId: credit.id };
+      }
+
+      if (active < subscription.quantity) {
+        return { creditId: null };
+      }
+
+      throw new BadRequestException(
+        'No tienes un cupo pagado disponible. Compra una sucursal adicional desde Facturación.',
+      );
+    }
+
+    const max = subscription.plan.maxBranches;
 
     if (max !== null && active >= max) {
       throw new BadRequestException(
         `Tu plan permite hasta ${max} sucursal(es) activa(s). Desactiva una o cambia de plan para crear otra.`,
+      );
+    }
+
+    return { creditId: null };
+  }
+
+  private async consumeBranchCredit(
+    tx: Prisma.TransactionClient,
+    creditId: string,
+    branchId: string,
+  ): Promise<void> {
+    const result = await tx.branchCredit.updateMany({
+      where: { id: creditId, status: BranchCreditStatus.AVAILABLE },
+      data: {
+        status: BranchCreditStatus.CONSUMED,
+        consumedByBranchId: branchId,
+        consumedAt: new Date(),
+      },
+    });
+
+    if (result.count !== 1) {
+      throw new ConflictException(
+        'El cupo pagado ya no está disponible. Recarga e inténtalo de nuevo.',
       );
     }
   }

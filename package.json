@@ -25,6 +25,7 @@
     "finance:demo": "node scripts/seed-finance-demo.mjs",
     "finance:validate": "ts-node --transpile-only scripts/validate-finance.ts",
     "finance:e2e": "ts-node --transpile-only scripts/e2e-finance.ts",
+    "migrate:repair-checksums": "node docker-scripts/repair-migration-checksums.mjs",
     "finance:images": "ts-node --transpile-only scripts/validate-ticket-images.ts",
     "mp:check": "node docker-scripts/check-mercadopago.mjs",
     "images:optimize": "ts-node --transpile-only scripts/optimize-existing-images.ts",

@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   HttpCode,
+  Param,
   Post,
   Query,
   UseGuards,
@@ -18,7 +19,12 @@ import { VerifiedEmailGuard } from '../auth/guards/verified-email.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { BillingService } from './billing.service';
-import { ChangePlanDto, SubscribeDto } from './dto/billing.dto';
+import {
+  BranchCheckoutDto,
+  ChangePlanDto,
+  ConfirmPurchaseDto,
+  SubscribeDto,
+} from './dto/billing.dto';
 import { requireOrganization } from './platform-admin.guard';
 
 @ApiTags('billing')
@@ -83,6 +89,70 @@ export class BillingController {
   @UseGuards(VerifiedEmailGuard)
   changePlan(@CurrentUser() user: JwtUser, @Body() dto: ChangePlanDto) {
     return this.billing.changePlan(requireOrganization(user), dto);
+  }
+
+  @ApiOperation({ summary: 'Cotizar una sucursal adicional' })
+  @RequirePermissions('organization:manage')
+  @Get('branch-quote')
+  branchQuote(
+    @CurrentUser() user: JwtUser,
+    @Query('interval') interval?: string,
+  ) {
+    if (
+      interval !== undefined &&
+      interval !== BillingInterval.MONTH &&
+      interval !== BillingInterval.YEAR
+    ) {
+      throw new BadRequestException('El intervalo debe ser MONTH o YEAR');
+    }
+
+    return this.billing.getBranchQuote(
+      requireOrganization(user),
+      interval as BillingInterval | undefined,
+    );
+  }
+
+  @ApiOperation({ summary: 'Comprar una sucursal adicional' })
+  @RequirePermissions('organization:manage')
+  @HttpCode(201)
+  @Post('branch-checkout')
+  @UseGuards(VerifiedEmailGuard)
+  branchCheckout(
+    @CurrentUser() user: JwtUser,
+    @Body() dto: BranchCheckoutDto = {},
+  ) {
+    return this.billing.startBranchCheckout(requireOrganization(user), dto);
+  }
+
+  @ApiOperation({ summary: 'Consultar una compra de suscripción' })
+  @RequirePermissions('organization:manage')
+  @Get('purchases/:id')
+  purchase(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.billing.getPurchase(requireOrganization(user), id);
+  }
+
+  @ApiOperation({ summary: 'Confirmar una compra contra Mercado Pago' })
+  @RequirePermissions('organization:manage')
+  @HttpCode(200)
+  @Post('purchases/:id/confirm')
+  confirmPurchase(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: ConfirmPurchaseDto,
+  ) {
+    return this.billing.confirmPurchase(
+      requireOrganization(user),
+      id,
+      dto,
+    );
+  }
+
+  @ApiOperation({ summary: 'Cancelar una compra pendiente' })
+  @RequirePermissions('organization:manage')
+  @HttpCode(200)
+  @Post('purchases/:id/cancel')
+  cancelPurchase(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    return this.billing.cancelPurchase(requireOrganization(user), id);
   }
 
   @ApiOperation({ summary: 'Cancelar la renovación automática' })

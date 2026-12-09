@@ -57,6 +57,34 @@ export interface MpAuthorizedPaymentSearch {
   results: MpAuthorizedPayment[];
 }
 
+export interface MpPreference {
+  id: string;
+  init_point?: string;
+  sandbox_init_point?: string;
+}
+
+export interface MpPayment {
+  id: number | string;
+  status?: string;
+  status_detail?: string;
+  transaction_amount?: number;
+  currency_id?: string;
+  external_reference?: string;
+  payment_method_id?: string;
+  date_approved?: string;
+  date_created?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface MpPaymentSearch {
+  paging?: {
+    offset?: number;
+    limit?: number;
+    total?: number;
+  };
+  results: MpPayment[];
+}
+
 export class BillingProviderError extends Error {
   constructor(
     readonly status: number,
@@ -133,6 +161,37 @@ export class BillingClient {
       body: payload,
       idempotencyKey,
     });
+  }
+
+  createPreference(
+    payload: unknown,
+    idempotencyKey: string,
+  ): Promise<MpPreference> {
+    return this.request<MpPreference>('/checkout/preferences', {
+      method: 'POST',
+      body: payload,
+      idempotencyKey,
+    });
+  }
+
+  getPayment(paymentId: string | number): Promise<MpPayment> {
+    return this.request<MpPayment>(
+      `/v1/payments/${encodeURIComponent(String(paymentId))}`,
+    );
+  }
+
+  searchPayments(query: {
+    externalReference: string;
+    limit?: number;
+  }): Promise<MpPaymentSearch> {
+    const params = new URLSearchParams({
+      external_reference: query.externalReference,
+      sort: 'date_created',
+      criteria: 'desc',
+      limit: String(query.limit ?? 10),
+    });
+
+    return this.request<MpPaymentSearch>(`/v1/payments/search?${params}`);
   }
 
   updatePreapproval(
