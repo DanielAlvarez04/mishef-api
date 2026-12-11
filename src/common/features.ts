@@ -121,13 +121,6 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     default: false,
   },
   {
-    key: "purchases.suggestions",
-    label: "Sugerencias de compra",
-    group: "application",
-    path: "/purchases/suggestions",
-    default: false,
-  },
-  {
     key: "suppliers",
     label: "Proveedores",
     group: "application",
@@ -197,7 +190,6 @@ export const FEATURE_KEYS = new Set(FEATURE_CATALOG.map((feature) => feature.key
 export const FEATURE_PARENTS: Record<string, string> = {
   'pos.payments': 'pos',
   'catalog.ai': 'catalog',
-  'purchases.suggestions': 'purchases',
   'intel.notifications': 'intel',
   'intel.anomalies': 'intel',
   loyalty: 'customers',

@@ -9,6 +9,7 @@ import { AppModule } from './app.module';
 import { IntelDigestService } from './intel/digest/intel-digest.service';
 import { TicketExtractionWorker } from './purchases/ticket-extraction.worker';
 import { TICKET_EXTRACT_QUEUE } from './purchases/ticket-queue.service';
+import { LoyaltyService } from './loyalty/loyalty.service';
 
 /**
  * Worker de Intel.
@@ -32,6 +33,7 @@ config(envPath ? { path: envPath } : {});
 const logger = new Logger('IntelWorker');
 const HEARTBEAT_QUEUE = 'intel-heartbeat';
 const DIGEST_QUEUE = 'intel-digest';
+const LOYALTY_EXPIRE_QUEUE = 'loyalty-expire';
 
 async function bootstrap() {
   // El worker consume la cola; no debe abrir otra instancia de pg-boss desde
@@ -49,6 +51,7 @@ async function bootstrap() {
   });
   const digest = app.get(IntelDigestService);
   const tickets = app.get(TicketExtractionWorker);
+  const loyalty = app.get(LoyaltyService);
 
   const boss = new PgBoss(connectionString);
   boss.on('error', (error) => logger.error(error));
@@ -56,6 +59,7 @@ async function bootstrap() {
   await boss.start();
   await boss.createQueue(HEARTBEAT_QUEUE);
   await boss.createQueue(DIGEST_QUEUE);
+  await boss.createQueue(LOYALTY_EXPIRE_QUEUE);
   await boss.createQueue(TICKET_EXTRACT_QUEUE, {
     retryLimit: 2,
     retryDelay: 30,
@@ -105,11 +109,22 @@ async function bootstrap() {
     );
   });
 
+  await boss.work(LOYALTY_EXPIRE_QUEUE, async () => {
+    const result = await loyalty.expireAll();
+    logger.log(
+      `Cashback vencido: $${(result.expiredCents / 100).toFixed(2)}`,
+    );
+  });
+
   await boss.schedule(HEARTBEAT_QUEUE, '*/5 * * * *', {
     source: 'schedule',
   });
   // 07:00 hora local del servidor (America/Mexico_City en producción).
   await boss.schedule(DIGEST_QUEUE, '0 7 * * *', { source: 'schedule' });
+  // 03:00: vence cashback que cumplió su plazo.
+  await boss.schedule(LOYALTY_EXPIRE_QUEUE, '0 3 * * *', {
+    source: 'schedule',
+  });
 
   if (process.env.INTEL_WORKER_SELF_TEST === '1') {
     await boss.send(HEARTBEAT_QUEUE, { source: 'self-test' });
@@ -118,7 +133,7 @@ async function bootstrap() {
   }
 
   logger.log(
-    `Worker listo. Colas: ${HEARTBEAT_QUEUE}, ${DIGEST_QUEUE}, ${TICKET_EXTRACT_QUEUE}`,
+    `Worker listo. Colas: ${HEARTBEAT_QUEUE}, ${DIGEST_QUEUE}, ${TICKET_EXTRACT_QUEUE}, ${LOYALTY_EXPIRE_QUEUE}`,
   );
 
   const shutdown = async (signal: string) => {
