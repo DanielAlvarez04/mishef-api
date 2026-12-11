@@ -14,6 +14,12 @@ import { Role } from '@prisma/client';
  */
 export const PERMISSIONS = {
   'users:manage': ['ADMIN'],
+  'customers:read': ['ADMIN', 'SUPERVISOR', 'CASHIER', 'WAITER'],
+  'customers:manage': ['ADMIN', 'SUPERVISOR'],
+  'loyalty:read': ['ADMIN', 'SUPERVISOR', 'CASHIER', 'WAITER'],
+  'loyalty:manage': ['ADMIN'],
+  'loyalty:adjust': ['ADMIN', 'SUPERVISOR'],
+  'loyalty:redeem': ['ADMIN', 'SUPERVISOR', 'CASHIER', 'WAITER'],
   'organization:manage': ['ADMIN'],
   'catalog:manage': ['ADMIN', 'INVENTORY_MANAGER'],
   'orders:draft': ['ADMIN', 'WAITER', 'CASHIER'],

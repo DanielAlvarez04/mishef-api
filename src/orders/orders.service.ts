@@ -39,6 +39,7 @@ import { ACTIVE_ROUND_STATUSES } from '../common/order-rounds';
 import { KitchenService } from '../kitchen/kitchen.service';
 import { KitchenTicketingService } from '../kitchen/kitchen-ticketing.service';
 import {
+  AttachOrderCustomerDto,
   CancelOrderDto,
   CreateOrderDto,
   OrderGuestDto,
@@ -66,6 +67,11 @@ const ALLOWED_TRANSITIONS: Record<OrderRoundStatus, OrderRoundStatus[]> = {
     OrderRoundStatus.CANCELLED,
   ],
   [OrderRoundStatus.PENDING_PAYMENT]: [
+    OrderRoundStatus.CANCELLED,
+  ],
+  [OrderRoundStatus.AWAITING_CONFIRMATION]: [
+    OrderRoundStatus.PENDING,
+    OrderRoundStatus.FIRED,
     OrderRoundStatus.CANCELLED,
   ],
   [OrderRoundStatus.FIRED]: [
@@ -1474,6 +1480,13 @@ export class OrdersService {
         taxTotal: true,
         pricesIncludeTax: true,
         deliveryFee: true,
+        customer: {
+          select: {
+            id: true,
+            name: true,
+            loyaltyAccount: { select: { balanceCents: true } },
+          },
+        },
         guests: {
           orderBy: { sortOrder: 'asc' },
           select: {
@@ -1561,6 +1574,18 @@ export class OrdersService {
       partySize: order.partySize,
       channel: order.channel,
       customerName: order.customerName,
+      customer: order.customer
+        ? {
+            id: order.customer.id,
+            name: order.customer.name,
+            loyaltyAccount: order.customer.loyaltyAccount
+              ? {
+                  balanceCents:
+                    order.customer.loyaltyAccount.balanceCents,
+                }
+              : null,
+          }
+        : null,
       total: order.total.toFixed(2),
       subtotal: order.subtotal.toFixed(2),
       taxTotal: order.taxTotal.toFixed(2),
@@ -2334,6 +2359,54 @@ export class OrdersService {
     });
 
     return { ...result.updated, warnings: result.warnings };
+  }
+
+  /** Vincula una cuenta abierta a un cliente del negocio. */
+  async attachCustomer(
+    organizationId: string | null,
+    userId: string | null,
+    orderId: string,
+    dto: AttachOrderCustomerDto,
+  ) {
+    const order = await this.getOrderRow(organizationId, orderId);
+
+    if (order.status !== OrderStatus.OPEN) {
+      throw new BadRequestException('La cuenta ya no está abierta');
+    }
+
+    const customer = await this.prisma.customer.findFirst({
+      where: {
+        id: dto.customerId,
+        organizationId: organizationId ?? undefined,
+        status: 'ACTIVE',
+      },
+      select: { id: true, name: true, phone: true },
+    });
+
+    if (!customer) throw new NotFoundException('Cliente no encontrado');
+
+    await this.prisma.$transaction([
+      this.prisma.order.update({
+        where: { id: orderId },
+        data: {
+          customerId: customer.id,
+          customerName: customer.name,
+          customerPhone: customer.phone,
+        },
+      }),
+      this.prisma.auditLog.create({
+        data: {
+          organizationId,
+          userId,
+          action: 'order.customer.attached',
+          entity: 'Order',
+          entityId: orderId,
+          newValues: { customerId: customer.id },
+        },
+      }),
+    ]);
+
+    return { customerId: customer.id, customerName: customer.name };
   }
 
   async cancelOrder(
@@ -5459,7 +5532,7 @@ export class OrdersService {
    * se extrae; si es false, el precio es neto y el impuesto se suma.
    * `OrderItem.subtotal` conserva siempre el bruto con impuesto.
    */
-  private async buildItems(
+  async buildItems(
     organizationId: string | null,
     items: RoundItemDto[],
     defaultTaxRate: Prisma.Decimal,

@@ -23,8 +23,10 @@ import { RequirePermissions } from '../common/decorators/require-permissions.dec
 import { RolesGuard } from '../common/guards/roles.guard';
 import { OrdersService } from './orders.service';
 import { OrdersEventsService, type OrderEvent } from './orders.events';
+import { PendingOrdersService } from './pending-orders.service';
 import { RequireFeature } from '../features/require-feature.decorator';
 import {
+  AttachOrderCustomerDto,
   CancelOrderDto,
   CreateOrderDto,
   MergeOrdersDto,
@@ -43,6 +45,7 @@ export class OrdersController {
   constructor(
     private readonly orders: OrdersService,
     private readonly events: OrdersEventsService,
+    private readonly pendingOrders: PendingOrdersService,
   ) {}
 
   /**
@@ -115,10 +118,65 @@ export class OrdersController {
     return this.orders.pendingTips(user.organizationId, branchId);
   }
 
+  @ApiOperation({ summary: 'Comandas del QR pendientes de confirmar' })
+  @RequirePermissions('orders:draft')
+  @Get('pending-confirmations')
+  pendingConfirmations(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+  ) {
+    return this.pendingOrders.list(user.organizationId!, branchId);
+  }
+
+  @ApiOperation({ summary: 'Confirmar una comanda del QR y enviarla a cocina' })
+  @RequirePermissions('orders:send')
+  @Post(':id/rounds/:roundId/confirm')
+  confirmPendingRound(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Param('roundId') roundId: string,
+  ) {
+    return this.pendingOrders.confirm(
+      user.organizationId!,
+      user.sub,
+      id,
+      roundId,
+    );
+  }
+
+  @ApiOperation({ summary: 'Rechazar una comanda del QR' })
+  @RequirePermissions('orders:send')
+  @Post(':id/rounds/:roundId/reject')
+  rejectPendingRound(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Param('roundId') roundId: string,
+    @Body() body: { reason?: string },
+  ) {
+    return this.pendingOrders.reject(
+      user.organizationId!,
+      user.sub,
+      id,
+      roundId,
+      body.reason ?? '',
+    );
+  }
+
   @ApiOperation({ summary: 'Detalle de una cuenta con rondas e historial' })
   @Get(':id')
   get(@CurrentUser() user: JwtUser, @Param('id') id: string) {
     return this.orders.get(user.organizationId, id);
+  }
+
+  @ApiOperation({ summary: 'Vincular la cuenta a un cliente del negocio' })
+  @RequirePermissions('orders:draft', 'customers:read')
+  @Patch(':id/customer')
+  attachCustomer(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Body() dto: AttachOrderCustomerDto,
+  ) {
+    return this.orders.attachCustomer(user.organizationId, user.sub, id, dto);
   }
 
   @ApiOperation({ summary: 'Detalle ligero de la comanda' })

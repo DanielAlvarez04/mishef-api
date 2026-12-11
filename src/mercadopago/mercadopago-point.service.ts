@@ -563,6 +563,13 @@ export class MercadoPagoPointService {
         });
       }
 
+      const refundedCents = Math.round(
+        Number(providerPayment?.refunded_amount ?? 0) * 100,
+      );
+      if (refundedCents > 0) {
+        await this.batches.handlePartialRefund(batchId, refundedCents);
+      }
+
       return;
     }
 
@@ -959,6 +966,16 @@ export class MercadoPagoPointService {
         });
       }
 
+      const refundedCents = Math.round(
+        Number(providerPayment?.refunded_amount ?? 0) * 100,
+      );
+      if (refundedCents > 0) {
+        await this.payments.handleExternalPartialRefund(
+          paymentId,
+          refundedCents,
+        );
+      }
+
       return;
     }
 
@@ -1079,6 +1096,8 @@ export class MercadoPagoPointService {
           newValues: { source: 'mercado_pago', providerStatus, detail },
         },
       });
+
+      await this.payments.handleExternalRefund(paymentId);
     }
   }
 

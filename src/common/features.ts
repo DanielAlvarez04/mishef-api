@@ -36,6 +36,14 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     default: true,
   },
   {
+    key: "menu.digital",
+    label: "Menú digital",
+    description: "Carta pública, QR general y QR por mesa.",
+    group: "service",
+    path: "/settings/menu-digital",
+    default: true,
+  },
+  {
     key: "pos",
     label: "Punto de venta",
     group: "service",
@@ -155,6 +163,22 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     default: true,
   },
   {
+    key: "customers",
+    label: "Clientes",
+    description: "Cuentas de comensales, registro público e historial.",
+    group: "application",
+    path: "/customers",
+    default: false,
+  },
+  {
+    key: "loyalty",
+    label: "Fidelización",
+    description: "Cashback, tarjeta digital y canje.",
+    group: "application",
+    path: "/loyalty",
+    default: false,
+  },
+  {
     key: "users",
     label: "Usuarios",
     group: "settings",
@@ -176,6 +200,7 @@ export const FEATURE_PARENTS: Record<string, string> = {
   'purchases.suggestions': 'purchases',
   'intel.notifications': 'intel',
   'intel.anomalies': 'intel',
+  loyalty: 'customers',
 };
 
 export function isFeatureEnabled(
@@ -223,6 +248,8 @@ const API_FEATURE_PATHS: Array<[string, string]> = [
   ["/waste", "waste"],
   ["/kitchen", "kitchen"],
   ["/users", "users"],
+  ["/customers", "customers"],
+  ["/loyalty", "loyalty"],
   ["/dashboard", "dashboard"],
 ];
 

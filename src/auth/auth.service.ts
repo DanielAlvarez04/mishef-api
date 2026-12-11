@@ -141,7 +141,7 @@ function sanitizeBusinessName(value?: string): string | null {
 
 const ACCESS_TOKEN_TTL = '15m';
 /** La impersonación es corta y no se renueva. */
-const IMPERSONATION_TTL_MS = 30 * 60 * 1000; // 30 minutos
+const IMPERSONATION_TTL_MS = 60 * 60 * 1000; // 1 hora
 const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 días
 const SESSION_ABSOLUTE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 días
 const EMAIL_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
@@ -1091,7 +1091,7 @@ export class AuthService {
       } satisfies JwtUser,
       {
         secret: this.config.get('JWT_ACCESS_SECRET'),
-        expiresIn: '30m',
+        expiresIn: '1h',
       },
     );
 

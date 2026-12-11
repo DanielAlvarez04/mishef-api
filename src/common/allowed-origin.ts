@@ -53,6 +53,24 @@ export function isAllowedWebOrigin(
   const normalized = normalizeOrigin(origin);
   if (!normalized) return false;
 
+  // Desarrollo local: `slug.localhost:3000` es un TenantOrigin válido aunque
+  // no use HTTPS. En producción esta rama no existe.
+  if (process.env.NODE_ENV !== 'production') {
+    try {
+      const url = new URL(normalized);
+      const host = url.hostname.toLowerCase();
+
+      if (
+        url.protocol === 'http:' &&
+        (host === 'localhost' || host.endsWith('.localhost'))
+      ) {
+        return true;
+      }
+    } catch {
+      // `normalized` ya se validó; cualquier fallo cae en la comprobación normal.
+    }
+  }
+
   return (
     normalized === normalizeOrigin(webOrigin) ||
     normalized === normalizeOrigin(apiOrigin) ||

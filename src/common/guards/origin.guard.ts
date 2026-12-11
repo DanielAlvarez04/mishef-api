@@ -32,7 +32,9 @@ export class OriginGuard implements CanActivate {
     const usesCookies = Boolean(
       request.cookies?.np_at ||
         request.cookies?.np_rt ||
-        request.cookies?.np_imp,
+        request.cookies?.np_imp ||
+        request.cookies?.np_ct ||
+        request.cookies?.np_cr,
     );
 
     if (!usesCookies || request.get('authorization')) {

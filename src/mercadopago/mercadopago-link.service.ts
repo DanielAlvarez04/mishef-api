@@ -211,6 +211,184 @@ export class MercadoPagoLinkService {
   }
 
   /**
+   * Link de pago de Checkout Pro para una comanda pública.
+   *
+   * No pasa por `PaymentsService.register` porque ese flujo exige caja abierta
+   * y espera a que la comanda esté confirmada. El pago electrónico se registra
+   * aparte y el webhook lo concilia; la comanda sigue pendiente de confirmación.
+   */
+  async createPublicLink(input: {
+    organizationId: string;
+    orderId: string;
+    publicToken: string;
+    amount: number;
+    label: string;
+  }) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: input.orderId, organizationId: input.organizationId },
+      select: { id: true, total: true, branchId: true, status: true },
+    });
+
+    if (!order) throw new NotFoundException('Pedido no encontrado');
+    if (order.status !== 'OPEN') {
+      throw new BadRequestException('El pedido ya no está abierto');
+    }
+
+    const paid = await this.prisma.payment.aggregate({
+      where: {
+        orderId: order.id,
+        status: PaymentStatus.CONFIRMED,
+      },
+      _sum: { amount: true },
+    });
+    const remaining = Number(order.total) - Number(paid._sum.amount ?? 0);
+
+    if (remaining <= 0) {
+      return { paid: true, paymentId: null, checkoutUrl: null };
+    }
+
+    const key = `public:${input.publicToken}`;
+    let payment = await this.prisma.payment.findFirst({
+      where: {
+        organizationId: input.organizationId,
+        idempotencyKey: key,
+      },
+    });
+
+    if (payment) {
+      if (
+        payment.status === PaymentStatus.CONFIRMED ||
+        payment.status === PaymentStatus.REFUNDED
+      ) {
+        return { paid: true, paymentId: payment.id, checkoutUrl: null };
+      }
+      if (payment.status !== PaymentStatus.PENDING) {
+        throw new BadRequestException(
+          'El link de pago ya no está disponible. Paga al recoger o entregar.',
+        );
+      }
+      if (payment.providerCheckoutUrl) {
+        return {
+          paid: false,
+          paymentId: payment.id,
+          checkoutUrl: payment.providerCheckoutUrl,
+        };
+      }
+    } else {
+      payment = await this.prisma.payment.create({
+        data: {
+          organizationId: input.organizationId,
+          branchId: order.branchId,
+          orderId: order.id,
+          method: PaymentMethod.MERCADO_PAGO_LINK,
+          amount: new Prisma.Decimal(remaining.toFixed(2)),
+          status: PaymentStatus.PENDING,
+          idempotencyKey: key,
+          provider: PROVIDER,
+          providerStatus: 'pending',
+          providerStatusDetail: 'public_link_pending',
+        },
+      });
+    }
+
+    const [organization, accessToken] = await Promise.all([
+      this.prisma.organization.findUniqueOrThrow({
+        where: { id: input.organizationId },
+        select: { currency: true, name: true },
+      }),
+      this.tokens.getAccessToken(input.organizationId),
+    ]);
+
+    const expiresAt = new Date(Date.now() + LINK_TTL_MS);
+    const webOrigin = (
+      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
+    ).replace(/\/$/, '');
+    const returnUrl = `${webOrigin}/mi/pedido/${input.publicToken}`;
+    const notificationUrl = this.notificationUrl();
+
+    try {
+      const preference = await this.client.createPreference(
+        accessToken,
+        {
+          items: [
+            {
+              id: payment.id,
+              title: `${organization.name} · ${input.label}`.slice(0, 120),
+              description: 'Pedido en línea',
+              quantity: 1,
+              currency_id: organization.currency,
+              unit_price: Number(remaining.toFixed(2)),
+            },
+          ],
+          external_reference: payment.id,
+          statement_descriptor: 'MISHEF',
+          expires: true,
+          expiration_date_to: expiresAt.toISOString(),
+          back_urls: {
+            success: returnUrl,
+            pending: returnUrl,
+            failure: returnUrl,
+          },
+          auto_return: 'approved',
+          ...(notificationUrl ? { notification_url: notificationUrl } : {}),
+          metadata: {
+            organizationId: input.organizationId,
+            orderId: order.id,
+            paymentId: payment.id,
+            publicToken: input.publicToken,
+            source: 'public_order',
+          },
+        },
+        payment.id,
+      );
+
+      const checkoutUrl = this.client.isTestMode
+        ? preference.sandbox_init_point ?? preference.init_point
+        : preference.init_point;
+
+      if (!checkoutUrl) {
+        throw new BadRequestException(
+          'Mercado Pago no devolvió el link de pago',
+        );
+      }
+
+      const updated = await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          provider: PROVIDER,
+          providerPreferenceId: preference.id,
+          providerCheckoutUrl: checkoutUrl,
+          providerStatus: 'pending',
+          providerStatusDetail: 'public_link_created',
+          expiresAt,
+          providerData: toJson(preference),
+        },
+      });
+
+      return {
+        paid: false,
+        paymentId: updated.id,
+        checkoutUrl,
+      };
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+
+      const message = providerMessage(error);
+      await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          providerStatus: 'create_failed',
+          providerStatusDetail: message.slice(0, 200),
+        },
+      });
+
+      throw new BadRequestException(
+        `No se pudo crear el link de pago: ${message}`,
+      );
+    }
+  }
+
+  /**
    * Crea un solo link de pago por el total del grupo.
    */
   async createGroupLink(
@@ -464,6 +642,13 @@ export class MercadoPagoLinkService {
             },
           },
         });
+
+        const refundedCents = Math.round(
+          (providerPayment.transaction_amount_refunded ?? 0) * 100,
+        );
+        if (refundedCents > 0) {
+          await this.batches.handlePartialRefund(batch.id, refundedCents);
+        }
       }
 
       return;
@@ -595,6 +780,18 @@ export class MercadoPagoLinkService {
             },
           },
         });
+
+        if (partial) {
+          const refundedCents = Math.round(
+            (providerPayment.transaction_amount_refunded ?? 0) * 100,
+          );
+          if (refundedCents > 0) {
+            await this.payments.handleExternalPartialRefund(
+              payment.id,
+              refundedCents,
+            );
+          }
+        }
       }
 
       return;
@@ -634,6 +831,8 @@ export class MercadoPagoLinkService {
               },
             },
           });
+
+          await this.payments.handleExternalRefund(payment.id);
         }
 
         return;

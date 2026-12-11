@@ -7,6 +7,9 @@ export type OrderEventType =
   | 'ORDER_CANCELLED'
   | 'ORDER_UPDATED'
   | 'ROUND_CREATED'
+  | 'ROUND_PENDING_CONFIRMATION'
+  | 'ROUND_CONFIRMED'
+  | 'ROUND_REJECTED'
   | 'ROUND_UPDATED';
 
 export interface OrderEvent {

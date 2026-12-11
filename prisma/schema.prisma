@@ -40,6 +40,9 @@ enum OrderRoundStatus {
   PENDING
   HELD
   PENDING_PAYMENT
+  /// Comanda enviada desde el menú público; espera que un mesero, cajero o
+  /// administrador la confirme antes de llegar a cocina.
+  AWAITING_CONFIRMATION
   FIRED
   PREPARING
   READY
@@ -119,6 +122,8 @@ enum PaymentMethod {
   MERCADO_PAGO_POINT
   /// Link de pago hospedado por Mercado Pago (Checkout Pro).
   MERCADO_PAGO_LINK
+  /// Canje de cashback del comensal. No representa dinero recibido.
+  CASHBACK
 }
 
 enum PaymentStatus {
@@ -126,6 +131,47 @@ enum PaymentStatus {
   CONFIRMED
   CANCELLED
   REFUNDED
+}
+
+/// Estado de la cuenta de un comensal. Separada del personal a propósito:
+/// no usa `Membership` ni el enum `Role`.
+enum CustomerStatus {
+  ACTIVE
+  BLOCKED
+}
+
+enum CustomerTokenPurpose {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}
+
+enum LoyaltyEntryType {
+  EARN
+  REDEEM
+  EXPIRE
+  ADJUST
+  REVERSAL
+}
+
+enum WalletPassProvider {
+  GOOGLE
+  APPLE
+}
+
+/// Origen de la cuenta. `POS` es la operación normal; `QR_TABLE` es el
+/// autoservicio desde el QR de una mesa.
+enum OrderOrigin {
+  POS
+  QR_TABLE
+  CUSTOMER_WEB
+}
+
+/// Origen de una ronda. Una ronda `QR_TABLE` puede nacer en
+/// `AWAITING_CONFIRMATION` y activarse después desde el POS.
+enum OrderRoundOrigin {
+  POS
+  QR_TABLE
+  CUSTOMER_WEB
 }
 
 /// Canal de venta de la cuenta.
@@ -397,6 +443,12 @@ model Organization {
   memberships             Membership[]
   branches                Branch[]
   orders                  Order[]
+  pushSubscriptions       PushSubscription[]
+  customers               Customer[]
+  digitalMenuSettings     DigitalMenuSettings?
+  loyaltyProgram          LoyaltyProgram?
+  loyaltyAccounts         LoyaltyAccount[]
+  loyaltyCards            LoyaltyCard[]
   payments                Payment[]
   inventoryMovements      InventoryMovement[]
   wastes                  Waste[]
@@ -528,6 +580,7 @@ model User {
   scheduleEntries               ScheduleEntry[]
   wastes                        Waste[]
   aiConversations               AiConversation[]
+  pushSubscriptions             PushSubscription[]
 
   @@index([isActive])
   @@index([username])
@@ -671,6 +724,223 @@ model AuthSession {
   @@index([userId, revokedAt])
   @@index([impersonatedById])
   @@index([expiresAt])
+}
+
+/// Suscripción Web Push de un dispositivo para avisos de pedidos listos.
+model PushSubscription {
+  id             String    @id @default(cuid())
+  userId         String
+  organizationId String
+  /// URL del endpoint del navegador. Único por dispositivo/navegador.
+  endpoint       String    @unique
+  /// Clave pública P-256 del cliente.
+  p256dh         String
+  /// Secreto de autenticación del cliente.
+  auth           String
+  userAgent      String?
+  lastUsedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([userId, organizationId])
+  @@index([organizationId])
+}
+
+/// Cuenta de un comensal dentro de un negocio.
+///
+/// Es deliberadamente independiente de `User`/`Membership`: el comensal no es
+/// personal, no cuenta para el límite de usuarios del plan y no puede entrar al
+/// panel. La misma persona puede tener una cuenta distinta en cada negocio.
+model Customer {
+  id             String         @id @default(cuid())
+  organizationId String
+  /// Correo normalizado a minúsculas. Único dentro del negocio.
+  email          String
+  passwordHash   String
+  name           String
+  phone          String?
+  birthday       DateTime?
+  status         CustomerStatus @default(ACTIVE)
+  emailVerified  Boolean        @default(false)
+  marketingOptIn Boolean        @default(false)
+  consentAt      DateTime?
+  consentVersion String?
+  /// Fecha de anonimización por retención o derecho de cancelación.
+  anonymizedAt   DateTime?
+  lastLoginAt    DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  sessions       CustomerSession[]
+  tokens         CustomerToken[]
+  orders         Order[]
+  loyaltyAccount LoyaltyAccount?
+  loyaltyCard    LoyaltyCard?
+
+  @@unique([organizationId, email])
+  @@index([organizationId, phone])
+  @@index([organizationId, createdAt])
+}
+
+/// Sesión de un comensal. Usa cookies propias (`np_ct`/`np_cr`) y un secreto
+/// JWT distinto al del personal.
+model CustomerSession {
+  id                  String    @id @default(cuid())
+  customerId          String
+  refreshTokenHash    String    @unique
+  expiresAt           DateTime
+  absoluteExpiresAt   DateTime
+  revokedAt           DateTime?
+  revokedReason       String?
+  replacedBySessionId String?
+  userAgent           String?
+  ip                  String?
+  lastUsedAt          DateTime?
+  createdAt           DateTime  @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, revokedAt])
+  @@index([expiresAt])
+}
+
+/// Token de un solo uso para verificar correo o restablecer contraseña.
+model CustomerToken {
+  id         String               @id @default(cuid())
+  customerId String
+  purpose    CustomerTokenPurpose
+  tokenHash  String               @unique
+  expiresAt  DateTime
+  usedAt     DateTime?
+  createdAt  DateTime             @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, purpose])
+  @@index([expiresAt])
+}
+
+/// Configuración del menú digital y del registro público de comensales.
+model DigitalMenuSettings {
+  id                   String   @id @default(cuid())
+  organizationId       String   @unique
+  enabled              Boolean  @default(false)
+  /// Permite pedir en línea (pickup) y desde el menú general.
+  orderingEnabled      Boolean  @default(false)
+  /// Permite pedir desde el QR de una mesa.
+  tableOrderingEnabled Boolean  @default(false)
+  /// Permite pedidos para recoger en el negocio.
+  pickupEnabled        Boolean  @default(false)
+  /// Permite pedidos a domicilio.
+  deliveryEnabled      Boolean  @default(false)
+  deliveryFeeCents     Int      @default(0)
+  minOrderCents        Int      @default(0)
+  pickupInstructions   String?
+  deliveryInstructions String?
+  /// Muestra el alta de cuenta de comensal en el menú público.
+  registrationEnabled  Boolean  @default(false)
+  /// Si es `false`, el pedido exige cuenta de comensal.
+  guestCheckout        Boolean  @default(true)
+  welcomeMessage       String?
+  footerMessage        String?
+  showAddress          Boolean  @default(true)
+  /// URL pública del banner 2:1 de la carta. `null` = gradiente de la marca.
+  bannerUrl            String?
+  /// Clave base de la imagen optimizada del banner en R2.
+  bannerKey            String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// Programa de cashback configurable por negocio.
+model LoyaltyProgram {
+  id                   String   @id @default(cuid())
+  organizationId       String   @unique
+  enabled              Boolean  @default(false)
+  /// Porcentaje de cashback (5.00 = 5 %).
+  earnPercent          Decimal  @db.Decimal(5, 2)
+  minPurchaseCents     Int      @default(0)
+  /// Tope de canje como porcentaje del total de la cuenta.
+  maxRedemptionPercent Int      @default(100)
+  /// Días de vigencia de cada acumulación; `null` = no vence.
+  expirationDays       Int?
+  /// TOTAL = sobre el total pagado; SUBTOTAL = sin impuesto.
+  earnBase             String   @default("TOTAL")
+  terms                String?
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model LoyaltyAccount {
+  id                    String   @id @default(cuid())
+  organizationId        String
+  customerId            String   @unique
+  balanceCents          Int      @default(0)
+  lifetimeEarnedCents   Int      @default(0)
+  lifetimeRedeemedCents Int      @default(0)
+  updatedAt             DateTime @updatedAt
+
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  customer     Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  entries      LoyaltyEntry[]
+
+  @@index([organizationId, balanceCents])
+}
+
+/// Asiento inmutable del saldo de cashback.
+model LoyaltyEntry {
+  id                String           @id @default(cuid())
+  accountId         String
+  type              LoyaltyEntryType
+  /// Positivo para EARN/ADJUST; negativo para REDEEM/EXPIRE.
+  amountCents       Int
+  /// Saldo restante de una acumulación; permite consumir FIFO y vencer sin
+  /// descontar puntos que ya se gastaron.
+  remainingCents    Int?
+  balanceAfterCents Int
+  orderId           String?
+  paymentId         String?
+  /// Solo en EARN: cuándo vence esta acumulación.
+  expiresAt         DateTime?
+  note              String?
+  idempotencyKey    String?          @unique
+  createdById       String?
+  createdAt         DateTime         @default(now())
+
+  account LoyaltyAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@index([accountId, createdAt])
+  @@index([accountId, expiresAt])
+  @@index([orderId])
+}
+
+/// Tarjeta digital del comensal. El token es bearer de consulta/canje; el
+/// canje siempre lo ejecuta un empleado autenticado.
+model LoyaltyCard {
+  id             String              @id @default(cuid())
+  customerId     String              @unique
+  organizationId String
+  token          String              @unique
+  code           String
+  isActive       Boolean             @default(true)
+  walletProvider WalletPassProvider?
+  walletObjectId String?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  customer     Customer     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, code])
+  @@index([organizationId, isActive])
 }
 
 model EmailVerificationToken {
@@ -1154,6 +1424,8 @@ model Menu {
   isActive       Boolean @default(true)
   /// Menú de referencia creado automáticamente con todo el catálogo.
   isGlobal       Boolean @default(false)
+  /// Publicado en el menú digital público. `isActive` sigue mandando en el POS.
+  isPublic       Boolean @default(false)
   sortOrder      Int     @default(0)
 
   /// Vigencia recurrente. `daysOfWeek` vacío = todos los días.
@@ -1181,6 +1453,7 @@ model Menu {
 
   @@unique([organizationId, name])
   @@index([organizationId, isActive])
+  @@index([organizationId, isPublic, sortOrder])
 }
 
 /// Artículo incluido en un menú, con su orden dentro de la colección.
@@ -1582,6 +1855,10 @@ model Order {
   isTakeaway       Boolean      @default(false)
   /// Canal de venta; `isTakeaway` se conserva por compatibilidad histórica.
   channel          OrderChannel @default(DINE_IN)
+  /// Origen de la cuenta: POS, QR de mesa o web del comensal.
+  origin           OrderOrigin  @default(POS)
+  /// Comensal titular de la cuenta, si se identificó.
+  customerId       String?
   customerName     String?
   customerPhone    String?
   deliveryAddress  String?
@@ -1620,6 +1897,7 @@ model Order {
   groupSplits    OrderGroupSplit[]
   tables         OrderTable[]
   group          OrderGroup?       @relation(fields: [groupId], references: [id], onDelete: SetNull)
+  customer       Customer?         @relation(fields: [customerId], references: [id], onDelete: SetNull)
   mergesAsTarget OrderMerge[]      @relation("OrderMergeTarget")
   mergesAsSource OrderMerge[]      @relation("OrderMergeSource")
 
@@ -1627,6 +1905,8 @@ model Order {
   @@index([organizationId, createdAt])
   @@index([organizationId, status, createdAt])
   @@index([organizationId, status, closedAt])
+  @@index([organizationId, customerId, createdAt])
+  @@index([customerId, createdAt])
   @@index([branchId, status, createdAt])
   @@index([branchId, createdAt])
   @@index([organizationId, ticketUid])
@@ -1769,6 +2049,10 @@ model DiningTable {
   rotation       Int              @default(0)
   seats          Int              @default(4)
   isActive       Boolean          @default(true)
+  /// Token estable del QR público de la mesa. Se guarda en claro para poder
+  /// reconstruir el enlace y reimprimir el QR; rotarlo invalida el anterior.
+  qrToken        String?          @unique
+  qrEnabled      Boolean          @default(true)
   sortOrder      Int              @default(0)
   createdAt      DateTime         @default(now())
   updatedAt      DateTime         @updatedAt
@@ -1912,11 +2196,18 @@ model OrderRound {
   orderId          String
   status           OrderRoundStatus @default(PENDING)
   courseId         String?
+  /// Origen de la ronda: POS o autoservicio del comensal.
+  origin           OrderRoundOrigin @default(POS)
+  /// Comensal que envió la ronda desde el menú público, si aplica.
+  customerId       String?
+  /// Token público para que el comensal siga su propia ronda.
+  publicToken      String?          @unique
   heldAt           DateTime?
   firedAt          DateTime?
-  idempotencyKey   String?          @unique
   sentAt           DateTime?
-  /// Usuario que envió la ronda; recibe el aviso cuando cocina la termina.
+  confirmedAt      DateTime?
+  confirmedById    String?
+  idempotencyKey   String?          @unique
   sentById         String?
   startedAt        DateTime?
   readyAt          DateTime?
@@ -2078,6 +2369,10 @@ model Payment {
   userId         String?
   method         PaymentMethod
   amount         Decimal       @db.Decimal(12, 2)
+  /// Reembolsado acumulado de este pago (parcial o total). Se usa para
+  /// reversar cashback proporcionalmente cuando el proveedor devuelve menos
+  /// que el importe original.
+  refundedAmount Decimal       @default(0) @db.Decimal(12, 2)
   status         PaymentStatus @default(PENDING)
   paidAt         DateTime?
   confirmedAt    DateTime?

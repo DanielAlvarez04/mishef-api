@@ -7,6 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import {
+  OrderRoundStatus,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -22,6 +23,7 @@ import { ACTIVE_ROUND_STATUSES } from '../common/order-rounds';
 import { OrdersEventsService } from '../orders/orders.events';
 import { OrderGroupsService } from '../orders/order-groups.service';
 import { OrderSplitsService } from '../orders/order-splits.service';
+import { LoyaltyService } from '../loyalty/loyalty.service';
 import {
   CreatePaymentDto,
   ReconcilePaymentDto,
@@ -79,6 +81,7 @@ export class PaymentsService {
     private readonly groups: OrderGroupsService,
     private readonly analytics: AnalyticsService,
     private readonly providers: ProviderPaymentRegistry,
+    private readonly loyalty: LoyaltyService,
   ) {}
 
   /**
@@ -197,6 +200,20 @@ export class PaymentsService {
     }
 
     const order = await this.getOpenOrder(organizationId, orderId);
+
+    const awaitingConfirmation = await this.prisma.orderRound.count({
+      where: {
+        orderId,
+        status: OrderRoundStatus.AWAITING_CONFIRMATION,
+      },
+    });
+
+    if (awaitingConfirmation > 0) {
+      throw new BadRequestException(
+        'Hay comandas del QR pendientes de confirmar. Ac?ptalas o rech?zalas antes de cobrar.',
+      );
+    }
+
     const amount = decimal(dto.amount, 'El importe');
     const tipAmount = new Prisma.Decimal(dto.tipAmount ?? 0).toDecimalPlaces(2);
     const session = await this.requireOpenSession(
@@ -1003,6 +1020,10 @@ export class PaymentsService {
               },
             });
 
+            await this.loyalty
+              .onPartialRefund(payment.id, Math.round(refunded * 100))
+              .catch(() => undefined);
+
             throw new ConflictException(
               `Mercado Pago reembolsó ${refunded.toFixed(2)} de ${ref.amount.toFixed(2)}. Revisa el cobro en Mercado Pago.`,
             );
@@ -1100,6 +1121,8 @@ export class PaymentsService {
 
     await this.splits.recomputeStatus(payment.splitId);
 
+    await this.loyalty.onPaymentVoided(paymentId).catch(() => undefined);
+
     await this.analytics.recordMany([
       {
         name: ANALYTICS_EVENTS.paymentVoided,
@@ -1121,6 +1144,22 @@ export class PaymentsService {
     ]);
 
     return result;
+  }
+
+  /**
+   * Un reembolso iniciado fuera del POS (webhook de Mercado Pago) también debe
+   * reversar el cashback. Se expone para que los servicios de MP no dependan
+   * del módulo de fidelización.
+   */
+  async handleExternalRefund(paymentId: string) {
+    await this.loyalty.onPaymentVoided(paymentId).catch(() => undefined);
+  }
+
+  /** Reembolso parcial confirmado por el proveedor (acumulado del pago). */
+  async handleExternalPartialRefund(paymentId: string, refundedCents: number) {
+    await this.loyalty
+      .onPartialRefund(paymentId, refundedCents)
+      .catch(() => undefined);
   }
 
   /**

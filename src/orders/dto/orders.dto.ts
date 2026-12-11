@@ -145,6 +145,13 @@ export class UpdateOrderTablesDto {
   tableIds!: string[];
 }
 
+/** Vincula una cuenta abierta a un cliente del negocio (POS). */
+export class AttachOrderCustomerDto {
+  @IsString()
+  @MaxLength(40)
+  customerId!: string;
+}
+
 export class MergeOrdersDto {
   @IsString()
   sourceOrderId!: string;

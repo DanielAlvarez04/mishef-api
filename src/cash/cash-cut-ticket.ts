@@ -102,6 +102,7 @@ const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   TRANSFER: 'Transferencia',
   MERCADO_PAGO_POINT: 'Point',
   MERCADO_PAGO_LINK: 'Link',
+  CASHBACK: 'Cashback',
 };
 
 const MOVEMENT_LABELS: Record<CashMovementType, string> = {

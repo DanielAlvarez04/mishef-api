@@ -10,6 +10,7 @@ export const ACTIVE_ROUND_STATUSES: OrderRoundStatus[] = [
   OrderRoundStatus.PENDING,
   OrderRoundStatus.HELD,
   OrderRoundStatus.PENDING_PAYMENT,
+  OrderRoundStatus.AWAITING_CONFIRMATION,
   OrderRoundStatus.FIRED,
   OrderRoundStatus.PREPARING,
   OrderRoundStatus.READY,

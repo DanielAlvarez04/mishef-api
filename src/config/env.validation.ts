@@ -7,7 +7,6 @@ const REQUIRED = [
   'JWT_ACCESS_SECRET',
   'JWT_REFRESH_SECRET',
 ] as const;
-
 const INSECURE_SECRETS = new Set([
   'cambiar-en-produccion',
   'default-secret',
@@ -26,6 +25,27 @@ export function validateEnv(
   }
 
   const isProduction = config.NODE_ENV === 'production';
+
+  // Secreto de las sesiones de comensal. Es opcional: si no existe, el
+  // CustomerJwtStrategy usa JWT_ACCESS_SECRET y valida además `typ: customer`.
+  // En producción conviene un secreto distinto.
+  if (
+    config.JWT_CUSTOMER_SECRET !== undefined &&
+    (typeof config.JWT_CUSTOMER_SECRET !== 'string' ||
+      config.JWT_CUSTOMER_SECRET.trim().length === 0)
+  ) {
+    throw new Error('JWT_CUSTOMER_SECRET no puede estar vacío');
+  }
+
+  if (
+    isProduction &&
+    config.JWT_CUSTOMER_SECRET &&
+    String(config.JWT_CUSTOMER_SECRET).length < 32
+  ) {
+    throw new Error(
+      'JWT_CUSTOMER_SECRET debe tener al menos 32 caracteres en producción',
+    );
+  }
 
   const hasGoogleId = Boolean(config.GOOGLE_CLIENT_ID);
   const hasGoogleSecret = Boolean(config.GOOGLE_CLIENT_SECRET);
@@ -87,6 +107,16 @@ export function validateEnv(
         'IMAGE_SERVICE_TOKEN debe tener al menos 32 caracteres',
       );
     }
+  }
+
+  // Web Push es opcional. Si se configura una llave, deben estar las dos.
+  const hasVapidPublic = Boolean(config.VAPID_PUBLIC_KEY);
+  const hasVapidPrivate = Boolean(config.VAPID_PRIVATE_KEY);
+
+  if (hasVapidPublic !== hasVapidPrivate) {
+    throw new Error(
+      'VAPID_PUBLIC_KEY y VAPID_PRIVATE_KEY deben configurarse juntas (o ninguna)',
+    );
   }
 
   // Intel es opcional. Si se declara una clave o un modelo, la configuración

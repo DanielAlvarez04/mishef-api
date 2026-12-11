@@ -501,6 +501,7 @@ const PAYMENT_METHOD_LABELS: Record<string, string> = {
   TRANSFER: 'Transferencia',
   MERCADO_PAGO_POINT: 'Tarjeta - Terminal Point',
   MERCADO_PAGO_LINK: 'Mercado Pago (link)',
+  CASHBACK: 'Cashback',
 };
 
 const DATE_FORMATTER = new Intl.DateTimeFormat('es-MX', {

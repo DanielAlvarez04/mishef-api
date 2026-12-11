@@ -16,6 +16,7 @@ import { OrderSplitsService } from './order-splits.service';
 import { OrderGroupsService } from './order-groups.service';
 import { OrderGroupSplitsService } from './order-group-splits.service';
 import { OrdersEventsService } from './orders.events';
+import { PendingOrdersService } from './pending-orders.service';
 
 @Module({
   imports: [AnalyticsModule, TicketSequenceModule],
@@ -34,10 +35,19 @@ import { OrdersEventsService } from './orders.events';
     OrderGroupsService,
     OrderGroupSplitsService,
     OrdersEventsService,
+    PendingOrdersService,
     KitchenService,
     KitchenConfigService,
     KitchenTicketingService,
   ],
-  exports: [OrdersEventsService, KitchenService, OrderSplitsService, OrderGroupsService, OrderGroupSplitsService],
+  exports: [
+    OrdersService,
+    OrdersEventsService,
+    KitchenService,
+    KitchenTicketingService,
+    OrderSplitsService,
+    OrderGroupsService,
+    OrderGroupSplitsService,
+  ],
 })
 export class OrdersModule {}

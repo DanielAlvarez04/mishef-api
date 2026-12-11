@@ -18,6 +18,7 @@ function build() {
   };
   const analytics = { recordMany: jest.fn().mockResolvedValue(undefined) };
   const providers = { find: jest.fn() };
+  const loyalty = { onPaymentVoided: jest.fn().mockResolvedValue(undefined) };
 
   const service = new PaymentsService(
     prisma as never,
@@ -26,6 +27,7 @@ function build() {
     {} as never, // groups
     analytics as never,
     providers as never,
+    loyalty as never,
   );
 
   const order = {

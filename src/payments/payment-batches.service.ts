@@ -713,6 +713,38 @@ export class PaymentBatchesService {
   }
 
   /** Reembolsa o anula un batch según el estado reportado por el proveedor. */
+  /** Reparte un reembolso parcial del batch entre sus cuentas. */
+  async handlePartialRefund(batchId: string, refundedCents: number) {
+    const batch = await this.prisma.paymentBatch.findUnique({
+      where: { id: batchId },
+      select: {
+        payments: {
+          select: { id: true, amount: true, method: true },
+        },
+      },
+    });
+    if (!batch) return;
+
+    const totalCents = batch.payments.reduce(
+      (sum, payment) => sum + Math.round(Number(payment.amount) * 100),
+      0,
+    );
+    if (totalCents <= 0 || refundedCents <= 0) return;
+
+    for (const payment of batch.payments) {
+      if (payment.method === PaymentMethod.CASHBACK) continue;
+      const share = Math.round(
+        (Math.round(Number(payment.amount) * 100) / totalCents) *
+          refundedCents,
+      );
+      if (share > 0) {
+        await this.payments
+          .handleExternalPartialRefund(payment.id, share)
+          .catch(() => undefined);
+      }
+    }
+  }
+
   async markRefunded(batchId: string, detail: string) {
     const batch = await this.prisma.paymentBatch.findUnique({
       where: { id: batchId },
@@ -759,6 +791,10 @@ export class PaymentBatchesService {
     });
 
     await this.groupSplits.recomputeStatus(batch.groupSplitId);
+
+    for (const payment of batch.payments) {
+      await this.payments.handleExternalRefund(payment.id).catch(() => undefined);
+    }
   }
 
   /** Actualiza el batch a CONFIRMADO si todos sus hijos lo están. */

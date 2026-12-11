@@ -44,6 +44,10 @@ import { IntelModule } from './intel/intel.module';
 import { SuppliersModule } from './suppliers/suppliers.module';
 import { PurchasesModule } from './purchases/purchases.module';
 import { FinanceModule } from './finance/finance.module';
+import { PushModule } from './push/push.module';
+import { CustomersModule } from './customers/customers.module';
+import { DigitalMenuModule } from './digital-menu/digital-menu.module';
+import { LoyaltyModule } from './loyalty/loyalty.module';
 
 @Module({
   imports: [
@@ -88,6 +92,10 @@ import { FinanceModule } from './finance/finance.module';
     SuppliersModule,
     PurchasesModule,
     FinanceModule,
+    PushModule,
+    CustomersModule,
+    DigitalMenuModule,
+    LoyaltyModule,
     HealthModule,
   ],
   controllers: [],
