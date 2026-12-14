@@ -444,7 +444,7 @@ export class CustomerAuthService {
       },
     });
 
-    const url = `${this.publicBaseUrl(organization)}/mi/restablecer?token=${encodeURIComponent(`${id}.${secret}`)}`;
+    const url = `${this.publicBaseUrl(organization)}/mi/reset?token=${encodeURIComponent(`${id}.${secret}`)}`;
     const emailBody = passwordResetEmail(this.mail.brand, 60, url);
 
     await this.mail
@@ -681,7 +681,7 @@ export class CustomerAuthService {
       },
     });
 
-    const url = `${this.publicBaseUrl(organization)}/mi/verificar?token=${encodeURIComponent(`${id}.${secret}`)}`;
+    const url = `${this.publicBaseUrl(organization)}/mi/verify?token=${encodeURIComponent(`${id}.${secret}`)}`;
     const emailBody = verificationEmail(this.mail.brand, url);
 
     await this.mail.send({

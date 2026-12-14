@@ -2,15 +2,18 @@
 //
 // Sirve para el arranque (las imágenes subidas antes de existir la cuota no
 // estaban contadas) y para corregir desviaciones. Suma el tamaño real de los
-// objetos del bucket, ignorando `{org}/tmp/` (subidas temporales que la regla
-// de ciclo de vida borra en 24 h).
+// objetos de imagen optimizada: todo el bucket público (catálogo, logos,
+// banners, media) y las carpetas de imágenes del privado (p. ej. `waste/`).
+// Ignora `{org}/tmp/` (temporales) y `{org}/tickets/` (tickets de compras y
+// finanzas, que no forman parte de la cuota de imágenes).
 //
 // Uso:
 //   node scripts/storage-recount.mjs           (solo muestra; no escribe)
 //   node scripts/storage-recount.mjs --apply   (actualiza la base)
 //
 // Requisitos:
-//   - DATABASE_URL y las variables R2_* en `api/.env`.
+//   - DATABASE_URL y las variables R2_* en `api/.env` (el token debe ver
+//     ambos buckets).
 //   - Ejecutar desde `api/`.
 
 import { config } from 'dotenv';
@@ -34,7 +37,14 @@ for (const name of [
   }
 }
 
-const bucket = process.env.R2_BUCKET || 'mishef-public';
+const publicBucket = process.env.R2_BUCKET || 'mishef-public';
+const privateBucket = process.env.R2_PRIVATE_BUCKET || 'mishef-private';
+
+/** Buckets y carpetas que forman la cuota de imágenes por organización. */
+const sources = [
+  { bucket: publicBucket, skipFolders: new Set(['tmp', 'tickets']) },
+  { bucket: privateBucket, skipFolders: new Set(['tmp', 'tickets']) },
+];
 
 const s3 = new S3Client({
   region: 'auto',
@@ -62,47 +72,54 @@ function formatBytes(bytes) {
 try {
   /** Bytes por organización (primer segmento de la clave). */
   const totals = new Map();
-  let continuationToken;
   let objects = 0;
   let ignored = 0;
 
-  do {
-    const page = await s3.send(
-      new ListObjectsV2Command({
-        Bucket: bucket,
-        ContinuationToken: continuationToken,
-      }),
-    );
+  for (const source of sources) {
+    let continuationToken;
+    let bucketObjects = 0;
 
-    for (const item of page.Contents ?? []) {
-      const key = item.Key ?? '';
-      const [organizationId, folder] = key.split('/');
+    do {
+      const page = await s3.send(
+        new ListObjectsV2Command({
+          Bucket: source.bucket,
+          ContinuationToken: continuationToken,
+        }),
+      );
 
-      if (!organizationId) continue;
+      for (const item of page.Contents ?? []) {
+        const key = item.Key ?? '';
+        const [organizationId, folder] = key.split('/');
 
-      if (folder === 'tmp') {
-        ignored += 1;
-        continue;
+        if (!organizationId) continue;
+
+        if (source.skipFolders.has(folder)) {
+          ignored += 1;
+          continue;
+        }
+
+        totals.set(
+          organizationId,
+          (totals.get(organizationId) ?? 0) + (item.Size ?? 0),
+        );
+        objects += 1;
+        bucketObjects += 1;
       }
 
-      totals.set(
-        organizationId,
-        (totals.get(organizationId) ?? 0) + (item.Size ?? 0),
-      );
-      objects += 1;
-    }
+      continuationToken = page.IsTruncated
+        ? page.NextContinuationToken
+        : undefined;
+    } while (continuationToken);
 
-    continuationToken = page.IsTruncated
-      ? page.NextContinuationToken
-      : undefined;
-  } while (continuationToken);
+    console.log(`${source.bucket}: ${bucketObjects} objetos contados.`);
+  }
 
   const organizations = await prisma.organization.findMany({
     select: { id: true, name: true, storageBytes: true },
   });
   const byId = new Map(organizations.map((org) => [org.id, org]));
 
-  console.log(`Bucket ${bucket}: ${objects} objetos contados, ${ignored} en tmp/.`);
+  console.log(`${objects} objetos contados en total, ${ignored} ignorados (tmp/tickets).`);
 
   let total = 0;
 

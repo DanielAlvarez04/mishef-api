@@ -16,6 +16,7 @@ import {
   OrderChannel,
   OrderGroupStatus,
   OrderMergeStatus,
+  OrderOrigin,
   OrderRoundStatus,
   OrderStatus,
   PaymentStatus,
@@ -661,6 +662,14 @@ export class OrdersService {
           organizationId: organizationId ?? undefined,
           ...(branchId ? { branchId } : {}),
           ...(filters.status ? { status: filters.status } : {}),
+          // Los pedidos públicos de pickup/domicilio no aparecen en el POS
+          // hasta que Mercado Pago confirma el pago.
+          NOT: {
+            origin: OrderOrigin.CUSTOMER_WEB,
+            rounds: {
+              every: { status: OrderRoundStatus.PENDING_PAYMENT },
+            },
+          },
         },
         // `include` devuelve todos los escalares de Order (incluido
         // `updatedAt`) además de estas relaciones.

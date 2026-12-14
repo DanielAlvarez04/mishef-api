@@ -60,6 +60,7 @@ function build() {
     catalogEntries,
     { releaseImage: jest.fn() } as never,
     { syncItem: jest.fn() } as never,
+    { publish: jest.fn() } as never,
   );
 
   return { service, prisma };

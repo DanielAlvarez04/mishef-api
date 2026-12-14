@@ -166,7 +166,7 @@ export class TicketExtractionService {
     }
 
     try {
-      const original = await getR2Object(key);
+      const original = await getR2Object(key, 'private');
 
       if (!original) {
         throw new BadRequestException('No se pudo leer el ticket de R2');

@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto';
 
 import { menuIsAvailableNow } from '../catalog/menus.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { PublicMenuEventsService } from '../public/public-events.service';
 import { StorageService } from '../storage/storage.service';
 import { PresignImageDto } from '../uploads/dto/presign-image.dto';
 import { imageAssetObjectKeys, imageFallbackUrl } from '../uploads/image-assets';
@@ -32,6 +33,7 @@ export class DigitalMenuService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
+    private readonly publicEvents: PublicMenuEventsService,
   ) {}
 
   async overview(organizationId: string, branchId: string | null) {
@@ -162,6 +164,8 @@ export class DigitalMenuService {
       },
     });
 
+    this.publicEvents.publish(organizationId);
+
     return this.getSettings(organizationId);
   }
 
@@ -246,6 +250,8 @@ export class DigitalMenuService {
         newValues: { isPublic: dto.isPublic },
       },
     });
+
+    this.publicEvents.publish(organizationId);
 
     return this.listMenus(organizationId);
   }
@@ -373,6 +379,8 @@ export class DigitalMenuService {
       await this.storage.releaseImage(organizationId, current.bannerKey);
     }
 
+    this.publicEvents.publish(organizationId);
+
     return { bannerUrl: imageFallbackUrl(stored.assets) };
   }
 
@@ -402,6 +410,8 @@ export class DigitalMenuService {
     });
 
     await this.storage.releaseImage(organizationId, current.bannerKey);
+
+    this.publicEvents.publish(organizationId);
 
     return { ok: true };
   }

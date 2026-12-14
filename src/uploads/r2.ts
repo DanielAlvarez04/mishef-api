@@ -59,8 +59,23 @@ function requiredEnv(name: string): string {
   return value;
 }
 
+/**
+ * Bucket lógico. `public` se sirve por `img.mishef.co`; `private` no tiene
+ * dominio público y solo se accede con URLs firmadas o desde la API.
+ */
+export type R2BucketKind = 'public' | 'private';
+
 export function r2Bucket(): string {
   return process.env.R2_BUCKET || 'mishef-public';
+}
+
+/** Bucket privado: tickets de compras/finanzas, fotos de merma, etc. */
+export function r2PrivateBucket(): string {
+  return process.env.R2_PRIVATE_BUCKET || 'mishef-private';
+}
+
+function bucketName(kind: R2BucketKind): string {
+  return kind === 'private' ? r2PrivateBucket() : r2Bucket();
 }
 
 /** URL pública del bucket, sin barra final. */
@@ -131,7 +146,11 @@ export function buildTempObjectKey(
   return `${organizationId}/tmp/${objectHash()}.${IMAGE_CONTENT_TYPES[contentType]}`;
 }
 
-/** Clave permanente de un ticket de compra (se conserva para auditoría). */
+/**
+ * Clave permanente de un ticket de compra o gasto (se conserva para auditoría).
+ *
+ * Vive en el bucket privado: nunca se publica en `img.mishef.co`.
+ */
 export function buildTicketObjectKey(
   organizationId: string,
   contentType: ImageContentType,
@@ -220,12 +239,17 @@ export const DOWNLOAD_URL_EXPIRES_IN = 3600;
  * Firma una lectura temporal de un objeto privado.
  *
  * Los tickets de compra no se publican en el dominio de R2: la API entrega una
- * URL firmada solo a la sesión que puede ver la compra.
+ * URL firmada solo a la sesión que puede ver la compra. Por defecto lee del
+ * bucket privado; pasa `'public'` explícitamente si algún día hace falta.
  */
-export function presignGetUrl(key: string, expiresIn = DOWNLOAD_URL_EXPIRES_IN) {
+export function presignGetUrl(
+  key: string,
+  expiresIn = DOWNLOAD_URL_EXPIRES_IN,
+  bucket: R2BucketKind = 'private',
+) {
   return getSignedUrl(
     r2Client(),
-    new GetObjectCommand({ Bucket: r2Bucket(), Key: key }),
+    new GetObjectCommand({ Bucket: bucketName(bucket), Key: key }),
     { expiresIn },
   );
 }
@@ -243,17 +267,23 @@ export function presignPutUrl(
   key: string,
   contentType: string,
   cacheControl?: string,
+  bucket: R2BucketKind = 'public',
 ) {
   return getSignedUrl(
     r2Client(),
     new PutObjectCommand({
-      Bucket: r2Bucket(),
+      Bucket: bucketName(bucket),
       Key: key,
       ContentType: contentType,
       ...(cacheControl ? { CacheControl: cacheControl } : {}),
     }),
     { expiresIn: UPLOAD_URL_EXPIRES_IN },
   );
+}
+
+/** Firma una subida directa del navegador al bucket privado. */
+export function presignPrivatePutUrl(key: string, contentType: string) {
+  return presignPutUrl(key, contentType, undefined, 'private');
 }
 
 /**
@@ -268,10 +298,11 @@ export async function putR2Object(
   body: Buffer,
   contentType: 'image/avif' | 'image/jpeg',
   cacheControl: string,
+  bucket: R2BucketKind = 'public',
 ): Promise<void> {
   await r2Client().send(
     new PutObjectCommand({
-      Bucket: r2Bucket(),
+      Bucket: bucketName(bucket),
       Key: key,
       Body: body,
       ContentType: contentType,
@@ -281,10 +312,13 @@ export async function putR2Object(
 }
 
 /** Descarga un objeto completo. Devuelve `null` si no existe o falla. */
-export async function getR2Object(key: string): Promise<Buffer | null> {
+export async function getR2Object(
+  key: string,
+  bucket: R2BucketKind = 'public',
+): Promise<Buffer | null> {
   try {
     const result = await r2Client().send(
-      new GetObjectCommand({ Bucket: r2Bucket(), Key: key }),
+      new GetObjectCommand({ Bucket: bucketName(bucket), Key: key }),
     );
 
     if (!result.Body) return null;
@@ -301,10 +335,13 @@ export async function getR2Object(key: string): Promise<Buffer | null> {
  * Es una comprobación best-effort: si R2 no responde, la subida ya validada en
  * el navegador se acepta igual.
  */
-export async function objectSize(key: string): Promise<number | null> {
+export async function objectSize(
+  key: string,
+  bucket: R2BucketKind = 'public',
+): Promise<number | null> {
   try {
     const head = await r2Client().send(
-      new HeadObjectCommand({ Bucket: r2Bucket(), Key: key }),
+      new HeadObjectCommand({ Bucket: bucketName(bucket), Key: key }),
     );
 
     return typeof head.ContentLength === 'number' ? head.ContentLength : null;
@@ -314,10 +351,13 @@ export async function objectSize(key: string): Promise<number | null> {
 }
 
 /** Borra un objeto. Un fallo aquí nunca debe romper el guardado del artículo. */
-export async function deleteR2Object(key: string): Promise<void> {
+export async function deleteR2Object(
+  key: string,
+  bucket: R2BucketKind = 'public',
+): Promise<void> {
   try {
     await r2Client().send(
-      new DeleteObjectCommand({ Bucket: r2Bucket(), Key: key }),
+      new DeleteObjectCommand({ Bucket: bucketName(bucket), Key: key }),
     );
   } catch {
     // Se ignora: el objeto huérfano se puede limpiar con una regla de ciclo de vida.
@@ -333,11 +373,14 @@ export async function deleteR2Object(key: string): Promise<void> {
 export async function copyR2Object(
   sourceKey: string,
   targetKey: string,
+  bucket: R2BucketKind = 'public',
 ): Promise<void> {
+  const name = bucketName(bucket);
+
   await r2Client().send(
     new CopyObjectCommand({
-      Bucket: r2Bucket(),
-      CopySource: `${r2Bucket()}/${sourceKey}`,
+      Bucket: name,
+      CopySource: `${name}/${sourceKey}`,
       Key: targetKey,
     }),
   );

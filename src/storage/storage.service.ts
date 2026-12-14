@@ -5,7 +5,11 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { imageObjectKeys } from '../uploads/image-assets';
-import { deleteR2Object, objectSize } from '../uploads/r2';
+import {
+  deleteR2Object,
+  objectSize,
+  type R2BucketKind,
+} from '../uploads/r2';
 
 /** Límite por sucursal: 250 MB. */
 export const STORAGE_LIMIT_PER_BRANCH = 250 * 1024 * 1024;
@@ -115,11 +119,14 @@ export class StorageService {
   async releaseImage(
     organizationId: string | null,
     key: string,
+    bucket: R2BucketKind = 'public',
   ): Promise<void> {
     const objectKeys = imageObjectKeys(key);
-    const bytes = await this.measureKeys(objectKeys);
+    const bytes = await this.measureKeys(objectKeys, bucket);
 
-    await Promise.all(objectKeys.map((objectKey) => deleteR2Object(objectKey)));
+    await Promise.all(
+      objectKeys.map((objectKey) => deleteR2Object(objectKey, bucket)),
+    );
 
     if (organizationId) {
       await this.release(organizationId, bytes);
@@ -130,9 +137,12 @@ export class StorageService {
     return this.measureKeys(imageObjectKeys(key));
   }
 
-  private async measureKeys(objectKeys: string[]): Promise<number> {
+  private async measureKeys(
+    objectKeys: string[],
+    bucket: R2BucketKind = 'public',
+  ): Promise<number> {
     const sizes = await Promise.all(
-      objectKeys.map((objectKey) => objectSize(objectKey)),
+      objectKeys.map((objectKey) => objectSize(objectKey, bucket)),
     );
 
     return sizes.reduce<number>((total, size) => total + (size ?? 0), 0);

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { InventoryMovementType, Prisma, UnitCode, CategoryKind } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { PublicMenuEventsService } from '../public/public-events.service';
 import {
   canonicalUnit,
   fromCanonicalQuantity,
@@ -129,6 +130,7 @@ export class RecipesService {
     private readonly catalogEntries: CatalogEntriesService,
     private readonly ingredientOptionGroups: IngredientOptionGroupsService,
     private readonly items: ItemsService,
+    private readonly publicEvents: PublicMenuEventsService,
   ) {}
 
   async list(organizationId: string | null, filters: RecipeFilters = {}) {
@@ -702,6 +704,8 @@ export class RecipesService {
       await this.publishInTx(tx, organizationId, recipe.id, dto);
     });
 
+    this.publicEvents.publish(organizationId);
+
     return this.findOne(organizationId, id);
   }
 
@@ -742,6 +746,8 @@ export class RecipesService {
         data: { isActive: false, isArchived: true },
       });
     });
+
+    this.publicEvents.publish(organizationId);
 
     return this.findOne(organizationId, id);
   }
@@ -1144,6 +1150,8 @@ export class RecipesService {
                   variant.manualCost === null
                     ? null
                     : toMoney(variant.manualCost),
+                description: variant.description?.trim() || null,
+                prepMinutes: variant.prepMinutes ?? null,
                 sortOrder: variant.sortOrder ?? index,
                 isActive: variant.isActive ?? true,
                 isPrimary: variant.isPrimary ?? false,
@@ -1185,6 +1193,12 @@ export class RecipesService {
                     ? null
                     : toMoney(variant.manualCost),
               }
+            : {}),
+          ...(variant.description !== undefined
+            ? { description: variant.description?.trim() || null }
+            : {}),
+          ...(variant.prepMinutes !== undefined
+            ? { prepMinutes: variant.prepMinutes ?? null }
             : {}),
           sortOrder: variant.sortOrder ?? index,
           isActive: variant.isActive ?? true,

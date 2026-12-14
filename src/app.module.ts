@@ -26,6 +26,7 @@ import { OriginGuard } from './common/guards/origin.guard';
 import { AnalyticsModule } from './analytics/analytics.module';
 import { AttendanceModule } from './attendance/attendance.module';
 import { WasteModule } from './waste/waste.module';
+import { PublicEventsModule } from './public/public-events.module';
 import { PublicModule } from './public/public.module';
 import { StorageModule } from './storage/storage.module';
 import { BillingModule } from './billing/billing.module';
@@ -61,6 +62,7 @@ import { LoyaltyModule } from './loyalty/loyalty.module';
     ]),
     PrismaModule,
     CommonModule,
+    PublicEventsModule,
     MailModule,
     AuthModule,
     UsersModule,

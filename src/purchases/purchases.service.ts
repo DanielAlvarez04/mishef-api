@@ -20,11 +20,11 @@ import { canonicalUnit, toCanonicalCost } from '../common/units';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import {
-  buildTicketObjectKey,
   IMAGE_CONTENT_TYPES,
+  buildTicketObjectKey,
   normalizeName,
   presignGetUrl,
-  presignPutUrl,
+  presignPrivatePutUrl,
   type ImageContentType,
 } from '../uploads/r2';
 import {
@@ -178,7 +178,7 @@ export class PurchasesService implements OnModuleInit, OnModuleDestroy {
     return {
       key,
       contentType: type,
-      uploadUrl: await presignPutUrl(key, type),
+      uploadUrl: await presignPrivatePutUrl(key, type),
     };
   }
 

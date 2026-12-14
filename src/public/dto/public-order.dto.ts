@@ -12,6 +12,15 @@ import {
 
 import { RoundItemDto } from '../../orders/dto/orders.dto';
 
+export class TrackPublicOrdersDto {
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayMaxSize(20)
+  @IsString({ each: true })
+  @MaxLength(80, { each: true })
+  tokens!: string[];
+}
+
 export class CreatePublicOrderDto {
   @IsOptional()
   @IsString()
@@ -32,6 +41,11 @@ export class CreatePublicOrderDto {
   @IsString()
   @MaxLength(240)
   deliveryAddress?: string;
+
+  /** Forma de pago para pickup/domicilio. */
+  @IsOptional()
+  @IsIn(['ONLINE', 'TRANSFER'])
+  paymentMethod?: 'ONLINE' | 'TRANSFER';
 
   @IsOptional()
   @IsString()

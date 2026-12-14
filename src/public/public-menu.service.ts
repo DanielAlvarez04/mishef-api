@@ -1,10 +1,24 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  type MessageEvent,
+} from '@nestjs/common';
 import { OrderRoundStatus, Prisma, PromotionType } from '@prisma/client';
+import {
+  filter,
+  from,
+  interval,
+  map,
+  merge,
+  switchMap,
+  type Observable,
+} from 'rxjs';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { menuIsAvailableNow } from '../catalog/menus.service';
 import { imageMainObjectKey } from '../uploads/image-assets';
 import { publicUrlForKey } from '../uploads/r2';
+import { PublicMenuEventsService } from './public-events.service';
 
 export interface PublicOrganization {
   id: string;
@@ -33,6 +47,12 @@ export interface PublicSettings {
   footerMessage: string | null;
   showAddress: boolean;
   bannerUrl: string | null;
+  /** Datos para pagar por transferencia bancaria. */
+  transferEnabled: boolean;
+  transferClabe: string | null;
+  transferBank: string | null;
+  transferAccountHolder: string | null;
+  transferInstructions: string | null;
 }
 
 const DEFAULT_SETTINGS: PublicSettings = {
@@ -53,11 +73,36 @@ const DEFAULT_SETTINGS: PublicSettings = {
   footerMessage: null,
   showAddress: true,
   bannerUrl: null,
+  transferEnabled: false,
+  transferClabe: null,
+  transferBank: null,
+  transferAccountHolder: null,
+  transferInstructions: null,
 };
 
 @Injectable()
 export class PublicMenuService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly events: PublicMenuEventsService,
+  ) {}
+
+  /** Cambios de precio, disponibilidad, secciones o banner en tiempo real. */
+  stream(input: { host?: string; slug?: string }): Observable<MessageEvent> {
+    return from(this.resolveOrganization(input)).pipe(
+      switchMap((organization) =>
+        merge(
+          this.events.stream.pipe(
+            filter((event) => event.organizationId === organization.id),
+            map(() => ({ data: { type: 'menu.updated' } }) as MessageEvent),
+          ),
+          interval(25_000).pipe(
+            map(() => ({ data: { type: 'ping' } }) as MessageEvent),
+          ),
+        ),
+      ),
+    );
+  }
 
   async menu(input: { slug?: string; host?: string; branch?: string }) {
     const organization = await this.resolveOrganization(input);
@@ -149,7 +194,16 @@ export class PublicMenuService {
                 },
                 variants: {
                   where: { isActive: true },
-                  select: { id: true },
+                  orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+                  select: {
+                    id: true,
+                    name: true,
+                    priceAdjust: true,
+                    description: true,
+                    prepMinutes: true,
+                    imageKey: true,
+                    imageUrl: true,
+                  },
                 },
                 optionGroups: { select: { id: true } },
                 extras: { where: { isActive: true }, select: { id: true } },
@@ -181,25 +235,57 @@ export class PublicMenuService {
 
           const group = row.group?.trim() || 'Sin grupo';
           const list = groups.get(group) ?? [];
-          const offer = this.offerFor(row.item, now);
-          list.push({
-            id: row.item.id,
-            name: row.item.name,
-            description: row.item.description,
-            price: offer?.price ?? Number(row.item.price),
-            originalPrice: offer?.originalPrice,
-            discountPercent: offer?.discountPercent,
-            offerLabel: offer?.offerLabel,
-            imageUrl: this.imageUrl(row.item.catalogEntry),
-            isSoldOut: row.item.isSoldOut,
-            isCombo: row.item.isCombo,
-            allergens: row.item.allergens,
-            prepMinutes: row.item.prepMinutes,
-            hasOptions:
-              row.item.variants.length > 0 ||
-              row.item.optionGroups.length > 0 ||
-              row.item.extras.length > 0,
-          });
+          const hasOptions =
+            row.item.optionGroups.length > 0 ||
+            row.item.extras.length > 0;
+          const baseImage = this.imageUrl(row.item.catalogEntry);
+
+          if (row.item.variants.length === 0) {
+            const offer = this.offerFor(row.item, now);
+            list.push({
+              id: row.item.id,
+              variantId: null,
+              name: row.item.name,
+              description: row.item.description,
+              price: offer?.price ?? Number(row.item.price),
+              originalPrice: offer?.originalPrice,
+              discountPercent: offer?.discountPercent,
+              offerLabel: offer?.offerLabel,
+              imageUrl: baseImage,
+              isSoldOut: row.item.isSoldOut,
+              isCombo: row.item.isCombo,
+              allergens: row.item.allergens,
+              prepMinutes: row.item.prepMinutes,
+              hasOptions,
+            });
+          } else {
+            for (const variant of row.item.variants) {
+              const priceAdjust = Number(variant.priceAdjust);
+              const offer = this.offerFor(row.item, now, priceAdjust);
+              const variantImage = this.imageUrl({
+                imageKey: variant.imageKey,
+                imageUrl: variant.imageUrl,
+              });
+
+              list.push({
+                id: row.item.id,
+                variantId: variant.id,
+                name: `${row.item.name} ${variant.name}`.trim(),
+                description: variant.description ?? row.item.description,
+                price: offer?.price ?? Number(row.item.price) + priceAdjust,
+                originalPrice: offer?.originalPrice,
+                discountPercent: offer?.discountPercent,
+                offerLabel: offer?.offerLabel,
+                imageUrl: variantImage ?? baseImage,
+                isSoldOut: row.item.isSoldOut,
+                isCombo: row.item.isCombo,
+                allergens: row.item.allergens,
+                prepMinutes: variant.prepMinutes ?? row.item.prepMinutes,
+                hasOptions,
+              });
+            }
+          }
+
           groups.set(group, list);
         }
 
@@ -222,13 +308,9 @@ export class PublicMenuService {
       })
       .filter((menu) => menu.groups.length > 0);
 
-    const allItems = [
-      ...new Map(
-        visible
-          .flatMap((menu) => menu.groups.flatMap((group) => group.items))
-          .map((item) => [item.id, item]),
-      ).values(),
-    ];
+    const allItems = visible.flatMap((menu) =>
+      menu.groups.flatMap((group) => group.items),
+    );
     const offers = allItems.filter((item) => item.offerLabel).slice(0, 6);
     const featured = await this.featured(organization.id, allItems);
     const onlinePaymentEnabled = await this.onlinePaymentEnabled(
@@ -366,6 +448,8 @@ export class PublicMenuService {
             name: true,
             priceAdjust: true,
             isPrimary: true,
+            description: true,
+            prepMinutes: true,
             imageKey: true,
             imageUrl: true,
           },
@@ -431,6 +515,8 @@ export class PublicMenuService {
           name: variant.name,
           priceAdjust: Number(variant.priceAdjust),
           isPrimary: variant.isPrimary,
+          description: variant.description,
+          prepMinutes: variant.prepMinutes,
           imageUrl: this.imageUrl({
             imageKey: variant.imageKey,
             imageUrl: variant.imageUrl,
@@ -567,28 +653,64 @@ export class PublicMenuService {
   }
 
   private async settings(organizationId: string): Promise<PublicSettings> {
-    const settings = await this.prisma.digitalMenuSettings.findUnique({
-      where: { organizationId },
-    });
+    const [settings, organization] = await Promise.all([
+      this.prisma.digitalMenuSettings.findUnique({
+        where: { organizationId },
+      }),
+      this.prisma.organization.findUnique({
+        where: { id: organizationId },
+        select: {
+          transferEnabled: true,
+          transferClabe: true,
+          transferBank: true,
+          transferAccountHolder: true,
+          transferInstructions: true,
+        },
+      }),
+    ]);
 
-    if (!settings) return { ...DEFAULT_SETTINGS };
+    const transferEnabled = Boolean(
+      organization?.transferEnabled &&
+        organization.transferClabe &&
+        organization.transferAccountHolder,
+    );
+
+    const base: PublicSettings = settings
+      ? {
+          enabled: settings.enabled,
+          orderingEnabled: settings.orderingEnabled,
+          tableOrderingEnabled: settings.tableOrderingEnabled,
+          pickupEnabled: settings.pickupEnabled,
+          deliveryEnabled: settings.deliveryEnabled,
+          deliveryFee: settings.deliveryFeeCents / 100,
+          minOrder: settings.minOrderCents / 100,
+          pickupInstructions: settings.pickupInstructions,
+          deliveryInstructions: settings.deliveryInstructions,
+          registrationEnabled: settings.registrationEnabled,
+          guestCheckout: settings.guestCheckout,
+          welcomeMessage: settings.welcomeMessage,
+          footerMessage: settings.footerMessage,
+          showAddress: settings.showAddress,
+          bannerUrl: settings.bannerUrl,
+          transferEnabled: false,
+          transferClabe: null,
+          transferBank: null,
+          transferAccountHolder: null,
+          transferInstructions: null,
+        }
+      : { ...DEFAULT_SETTINGS };
 
     return {
-      enabled: settings.enabled,
-      orderingEnabled: settings.orderingEnabled,
-      tableOrderingEnabled: settings.tableOrderingEnabled,
-      pickupEnabled: settings.pickupEnabled,
-      deliveryEnabled: settings.deliveryEnabled,
-      deliveryFee: settings.deliveryFeeCents / 100,
-      minOrder: settings.minOrderCents / 100,
-      pickupInstructions: settings.pickupInstructions,
-      deliveryInstructions: settings.deliveryInstructions,
-      registrationEnabled: settings.registrationEnabled,
-      guestCheckout: settings.guestCheckout,
-      welcomeMessage: settings.welcomeMessage,
-      footerMessage: settings.footerMessage,
-      showAddress: settings.showAddress,
-      bannerUrl: settings.bannerUrl,
+      ...base,
+      transferEnabled,
+      transferClabe: transferEnabled ? organization?.transferClabe ?? null : null,
+      transferBank: transferEnabled ? organization?.transferBank ?? null : null,
+      transferAccountHolder: transferEnabled
+        ? organization?.transferAccountHolder ?? null
+        : null,
+      transferInstructions: transferEnabled
+        ? organization?.transferInstructions ?? null
+        : null,
     };
   }
 
@@ -789,13 +911,15 @@ export class PublicMenuService {
       }>;
     },
     now: Date,
+    variantAdjust = 0,
   ) {
     const promotion = item.promotions.find((candidate) =>
       this.promotionIsActiveNow(candidate, now),
     );
     if (!promotion) return null;
 
-    const price = Number(item.price);
+    const basePrice = Number(item.price);
+    const price = basePrice + variantAdjust;
     if (!Number.isFinite(price) || price <= 0) return null;
 
     const componentPrice = (itemId: string | null, variantId: string | null) => {
@@ -826,7 +950,8 @@ export class PublicMenuService {
         effective = price - Number(promotion.value);
         break;
       case PromotionType.SPECIAL_PRICE:
-        effective = Number(promotion.specialPrice ?? price);
+        effective =
+          Number(promotion.specialPrice ?? basePrice) + variantAdjust;
         break;
       case PromotionType.BOGO:
         label = '2x1';
@@ -926,7 +1051,7 @@ export class PublicMenuService {
 
     const since = new Date(Date.now() - 30 * 86_400_000);
     const rows = await this.prisma.orderItem.groupBy({
-      by: ['itemId'],
+      by: ['itemId', 'itemVariantId'],
       where: {
         itemId: { in: items.map((item) => item.id) },
         orderRound: {
@@ -943,11 +1068,21 @@ export class PublicMenuService {
       take: 10,
     });
 
-    const byId = new Map(items.map((item) => [item.id, item]));
-    const result = rows.flatMap((row) => {
-      const item = byId.get(row.itemId);
-      return item ? [item] : [];
-    });
+    // Cada tarjeta es artículo + presentación. Las ventas sin presentación
+    // (`itemVariantId` nulo) solo cuentan para artículos sin presentaciones;
+    // las de artículos que hoy tienen presentaciones se ignoran.
+    const byKey = new Map<string, PublicMenuItem>();
+
+    for (const item of items) {
+      byKey.set(`${item.id}:${item.variantId ?? ""}`, item);
+    }
+
+    const result = rows
+      .flatMap((row) => {
+        const item = byKey.get(`${row.itemId}:${row.itemVariantId ?? ""}`);
+        return item ? [item] : [];
+      })
+      .slice(0, 10);
 
     if (result.length > 0) return result;
 
@@ -1024,6 +1159,8 @@ export class PublicMenuService {
 
 export interface PublicMenuItem {
   id: string;
+  /** Presentación concreta; `null`/ausente = artículo sin presentaciones. */
+  variantId?: string | null;
   name: string;
   description: string | null;
   price: number;

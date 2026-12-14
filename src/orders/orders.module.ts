@@ -43,6 +43,7 @@ import { PendingOrdersService } from './pending-orders.service';
   exports: [
     OrdersService,
     OrdersEventsService,
+    PendingOrdersService,
     KitchenService,
     KitchenTicketingService,
     OrderSplitsService,

@@ -210,7 +210,7 @@ async function cleanup(purchaseId, key) {
     await r2
       .send(
         new DeleteObjectCommand({
-          Bucket: process.env.R2_BUCKET ?? 'mishef-public',
+          Bucket: process.env.R2_PRIVATE_BUCKET ?? 'mishef-private',
           Key: key,
         }),
       )

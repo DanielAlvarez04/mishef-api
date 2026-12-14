@@ -48,6 +48,7 @@ import {
 } from './dto/option.dto';
 import { isNoPriceOptionGroup } from './option-presets';
 import { invalidateGlobalMenu } from './global-menu-cache';
+import { PublicMenuEventsService } from '../public/public-events.service';
 
 const itemOptionGroupsInclude = {
   orderBy: { sortOrder: 'asc' as const },
@@ -252,6 +253,7 @@ export class ItemsService {
     private readonly catalogEntries: CatalogEntriesService,
     private readonly storage: StorageService,
     private readonly ingredientOptionGroups: IngredientOptionGroupsService,
+    private readonly publicEvents: PublicMenuEventsService,
   ) {}
 
   async list(organizationId: string | null, filters: ItemFilters = {}) {
@@ -634,6 +636,8 @@ export class ItemsService {
                 variant.manualCost === null
                   ? null
                   : toMoney(variant.manualCost),
+              description: normalizeOptional(variant.description),
+              prepMinutes: variant.prepMinutes ?? null,
               sortOrder: variant.sortOrder ?? index,
               isActive: variant.isActive ?? true,
             })),
@@ -708,6 +712,8 @@ export class ItemsService {
 
       return created;
     });
+
+    this.publicEvents.publish(organizationId);
 
     return this.findOne(organizationId, item.id);
   }
@@ -888,6 +894,8 @@ export class ItemsService {
       this.ingredientOptionGroups.syncItem(tx, organizationId, item.id),
     );
 
+    this.publicEvents.publish(organizationId);
+
     return this.findOne(organizationId, item.id);
   }
 
@@ -944,6 +952,14 @@ export class ItemsService {
             : variant.manualCost === null
               ? null
               : toMoney(variant.manualCost);
+        const description =
+          variant.description === undefined
+            ? undefined
+            : normalizeOptional(variant.description);
+        const prepMinutes =
+          variant.prepMinutes === undefined
+            ? undefined
+            : (variant.prepMinutes ?? null);
         const sortOrder = variant.sortOrder ?? index;
         const isActive = variant.isActive ?? true;
         const isPrimary = index === primaryIndex;
@@ -966,6 +982,15 @@ export class ItemsService {
         }
         if (manualCost !== undefined && !sameDecimal(manualCost, match.manualCost)) {
           data.manualCost = manualCost;
+        }
+        if (
+          description !== undefined &&
+          (description ?? null) !== (match.description ?? null)
+        ) {
+          data.description = description;
+        }
+        if (prepMinutes !== undefined && prepMinutes !== match.prepMinutes) {
+          data.prepMinutes = prepMinutes;
         }
         if (sortOrder !== match.sortOrder) data.sortOrder = sortOrder;
         if (isActive !== match.isActive) data.isActive = isActive;
@@ -990,6 +1015,8 @@ export class ItemsService {
               variant.manualCost === null
                 ? null
                 : toMoney(variant.manualCost),
+            description: normalizeOptional(variant.description),
+            prepMinutes: variant.prepMinutes ?? null,
             sortOrder: variant.sortOrder ?? index,
             isActive: variant.isActive ?? true,
           },
@@ -1133,6 +1160,8 @@ export class ItemsService {
       data: { isActive: false },
     });
 
+    this.publicEvents.publish(organizationId);
+
     return { ok: true };
   }
 
@@ -1227,6 +1256,8 @@ export class ItemsService {
         .map((key) => this.storage.releaseImage(organizationId!, key)),
     );
 
+    this.publicEvents.publish(organizationId);
+
     return { ok: true, deletedCount: items.length };
   }
 
@@ -1249,6 +1280,8 @@ export class ItemsService {
         name,
         priceAdjust: toMoney(dto.priceAdjust ?? 0),
         recipeFactor: new Prisma.Decimal(dto.recipeFactor ?? 1),
+        description: normalizeOptional(dto.description),
+        prepMinutes: dto.prepMinutes ?? null,
         sortOrder: dto.sortOrder ?? 0,
         isActive: dto.isActive ?? true,
       },
@@ -1289,6 +1322,12 @@ export class ItemsService {
         : dto.manualCost === null
           ? null
           : toMoney(dto.manualCost);
+    const description =
+      dto.description === undefined
+        ? undefined
+        : normalizeOptional(dto.description);
+    const prepMinutes =
+      dto.prepMinutes === undefined ? undefined : (dto.prepMinutes ?? null);
 
     const data: Prisma.ItemVariantUncheckedUpdateInput = {};
 
@@ -1304,6 +1343,15 @@ export class ItemsService {
     }
     if (manualCost !== undefined && !sameDecimal(manualCost, variant.manualCost)) {
       data.manualCost = manualCost;
+    }
+    if (
+      description !== undefined &&
+      (description ?? null) !== (variant.description ?? null)
+    ) {
+      data.description = description;
+    }
+    if (prepMinutes !== undefined && prepMinutes !== variant.prepMinutes) {
+      data.prepMinutes = prepMinutes;
     }
     if (dto.sortOrder !== undefined && dto.sortOrder !== variant.sortOrder) {
       data.sortOrder = dto.sortOrder;

@@ -251,30 +251,49 @@ export class MercadoPagoLinkService {
     let payment = await this.prisma.payment.findFirst({
       where: {
         organizationId: input.organizationId,
-        idempotencyKey: key,
+        orderId: order.id,
+        method: PaymentMethod.MERCADO_PAGO_LINK,
+        status: PaymentStatus.PENDING,
       },
+      orderBy: { createdAt: 'desc' },
     });
 
-    if (payment) {
-      if (
-        payment.status === PaymentStatus.CONFIRMED ||
-        payment.status === PaymentStatus.REFUNDED
-      ) {
-        return { paid: true, paymentId: payment.id, checkoutUrl: null };
-      }
-      if (payment.status !== PaymentStatus.PENDING) {
-        throw new BadRequestException(
-          'El link de pago ya no está disponible. Paga al recoger o entregar.',
-        );
-      }
-      if (payment.providerCheckoutUrl) {
-        return {
-          paid: false,
-          paymentId: payment.id,
-          checkoutUrl: payment.providerCheckoutUrl,
-        };
-      }
-    } else {
+    // Un intento vencido se cancela y se genera uno nuevo: el guest puede
+    // reintentar el pago desde el seguimiento.
+    if (payment?.expiresAt && payment.expiresAt.getTime() <= Date.now()) {
+      await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: PaymentStatus.CANCELLED,
+          providerStatus: 'expired',
+        },
+      });
+      payment = null;
+    }
+
+    if (
+      payment &&
+      Number(payment.amount) !== Number(remaining.toFixed(2))
+    ) {
+      await this.prisma.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: PaymentStatus.CANCELLED,
+          providerStatus: 'amount_changed',
+        },
+      });
+      payment = null;
+    }
+
+    if (payment?.providerCheckoutUrl) {
+      return {
+        paid: false,
+        paymentId: payment.id,
+        checkoutUrl: payment.providerCheckoutUrl,
+      };
+    }
+
+    if (!payment) {
       payment = await this.prisma.payment.create({
         data: {
           organizationId: input.organizationId,
@@ -283,7 +302,7 @@ export class MercadoPagoLinkService {
           method: PaymentMethod.MERCADO_PAGO_LINK,
           amount: new Prisma.Decimal(remaining.toFixed(2)),
           status: PaymentStatus.PENDING,
-          idempotencyKey: key,
+          idempotencyKey: `${key}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
           provider: PROVIDER,
           providerStatus: 'pending',
           providerStatusDetail: 'public_link_pending',
@@ -294,16 +313,19 @@ export class MercadoPagoLinkService {
     const [organization, accessToken] = await Promise.all([
       this.prisma.organization.findUniqueOrThrow({
         where: { id: input.organizationId },
-        select: { currency: true, name: true },
+        select: {
+          currency: true,
+          name: true,
+          slug: true,
+          domain: true,
+          domainVerifiedAt: true,
+        },
       }),
       this.tokens.getAccessToken(input.organizationId),
     ]);
 
     const expiresAt = new Date(Date.now() + LINK_TTL_MS);
-    const webOrigin = (
-      this.config.get<string>('WEB_ORIGIN') ?? 'http://localhost:3000'
-    ).replace(/\/$/, '');
-    const returnUrl = `${webOrigin}/mi/pedido/${input.publicToken}`;
+    const returnUrl = `${this.publicBaseUrl(organization)}/mi/order/${input.publicToken}`;
     const notificationUrl = this.notificationUrl();
 
     try {
@@ -882,6 +904,29 @@ export class MercadoPagoLinkService {
     if (!apiOrigin || !/^https:\/\//i.test(apiOrigin)) return null;
 
     return `${apiOrigin.replace(/\/$/, '')}/v1/webhooks/mercadopago`;
+  }
+
+  /**
+   * Un pedido público pagado pasa de `PENDING_PAYMENT` a la bandeja de
+   * confirmación del POS. Hasta que MP no confirma, no es visible para cocina.
+   */
+  private publicBaseUrl(organization: {
+    slug: string;
+    domain: string | null;
+    domainVerifiedAt: Date | null;
+  }) {
+    if (organization.domain && organization.domainVerifiedAt) {
+      return `https://${organization.domain}`;
+    }
+
+    const webOrigin = this.config.get<string>('WEB_ORIGIN');
+    if (this.config.get('NODE_ENV') !== 'production') {
+      return (webOrigin ?? 'http://localhost:3000').replace(/\/$/, '');
+    }
+
+    const tenantDomain =
+      this.config.get<string>('TENANT_DOMAIN')?.trim() || 'mishef.co';
+    return `https://${organization.slug}.${tenantDomain}`;
   }
 
   private async expireStaleLinks(organizationId: string, orderId: string) {

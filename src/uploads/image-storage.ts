@@ -11,6 +11,7 @@ import {
   deleteR2Object,
   publicUrlForKey,
   putR2Object,
+  type R2BucketKind,
 } from './r2';
 import { BadRequestException } from '@nestjs/common';
 import sharp from 'sharp';
@@ -34,6 +35,7 @@ export interface StoredImage {
 export async function storeOptimizedImage(
   folder: string,
   input: Buffer,
+  bucket: R2BucketKind = 'public',
 ): Promise<StoredImage> {
   const processed = await processImage(input);
   let bytes = 0;
@@ -51,18 +53,20 @@ export async function storeOptimizedImage(
         variant.avif,
         'image/avif',
         IMMUTABLE_CACHE_CONTROL,
+        bucket,
       );
       await putR2Object(
         `${key}-${size}.jpg`,
         variant.jpeg,
         'image/jpeg',
         IMMUTABLE_CACHE_CONTROL,
+        bucket,
       );
     }
   } catch (error) {
     // Los borrados no se facturan: limpiar es más barato que dejar huérfanos.
     for (const objectKey of imageAssetObjectKeys(key)) {
-      await deleteR2Object(objectKey);
+      await deleteR2Object(objectKey, bucket);
     }
 
     throw error;

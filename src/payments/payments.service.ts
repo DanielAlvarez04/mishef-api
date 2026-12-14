@@ -7,6 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import {
+  OrderOrigin,
   OrderRoundStatus,
   OrderStatus,
   PaymentMethod,
@@ -21,6 +22,7 @@ import { ANALYTICS_EVENTS } from '../analytics/analytics.events';
 import { rolesHavePermission } from '../common/permissions';
 import { ACTIVE_ROUND_STATUSES } from '../common/order-rounds';
 import { OrdersEventsService } from '../orders/orders.events';
+import { PendingOrdersService } from '../orders/pending-orders.service';
 import { OrderGroupsService } from '../orders/order-groups.service';
 import { OrderSplitsService } from '../orders/order-splits.service';
 import { LoyaltyService } from '../loyalty/loyalty.service';
@@ -77,6 +79,7 @@ export class PaymentsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: OrdersEventsService,
+    private readonly pendingOrders: PendingOrdersService,
     private readonly splits: OrderSplitsService,
     private readonly groups: OrderGroupsService,
     private readonly analytics: AnalyticsService,
@@ -764,6 +767,18 @@ export class PaymentsService {
         options.userId ?? payment.userId ?? null,
       );
 
+      await this.releasePublicRounds(
+        organizationId,
+        payment.orderId,
+        options.userId ?? payment.userId ?? null,
+      );
+
+      this.events.publish({
+        type: 'ORDER_UPDATED',
+        organizationId,
+        orderId: payment.orderId,
+      });
+
       return { ...payment, duplicated: true, orderClosed };
     }
 
@@ -889,7 +904,75 @@ export class PaymentsService {
       options.userId ?? payment.userId ?? null,
     );
 
+    await this.releasePublicRounds(
+      organizationId,
+      payment.orderId,
+      options.userId ?? payment.userId ?? null,
+    );
+
+    this.events.publish({
+      type: 'ORDER_UPDATED',
+      organizationId,
+      orderId: payment.orderId,
+    });
+
     return { ...result, orderClosed };
+  }
+
+  /**
+   * Un pedido público pagado pasa de `PENDING_PAYMENT` a la bandeja de
+   * confirmación del POS. Hasta que el pago no se confirma, no es visible
+   * para cocina.
+   */
+  private async releasePublicRounds(
+    organizationId: string | null,
+    orderId: string,
+    userId: string | null,
+  ) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, organizationId: organizationId ?? undefined },
+      select: { origin: true, organizationId: true, branchId: true },
+    });
+
+    if (!order || order.origin !== OrderOrigin.CUSTOMER_WEB) return;
+
+    const rounds = await this.prisma.orderRound.findMany({
+      where: { orderId, status: OrderRoundStatus.PENDING_PAYMENT },
+      select: { id: true },
+    });
+
+    if (rounds.length === 0) return;
+
+    for (const round of rounds) {
+      try {
+        await this.pendingOrders.autoConfirmPaid(
+          order.organizationId ?? organizationId ?? '',
+          userId,
+          orderId,
+          round.id,
+        );
+      } catch {
+        // Si el envío automático falla, la comanda queda en la bandeja manual
+        // para que el staff no pierda el pedido.
+        await this.prisma.orderRound.updateMany({
+          where: {
+            id: round.id,
+            status: OrderRoundStatus.PENDING_PAYMENT,
+          },
+          data: { status: OrderRoundStatus.AWAITING_CONFIRMATION },
+        });
+
+        this.events.publish({
+          type: 'ROUND_PENDING_CONFIRMATION',
+          organizationId,
+          branchId: order.branchId,
+          orderId,
+          roundId: round.id,
+          status: OrderRoundStatus.AWAITING_CONFIRMATION,
+          tableNumber: null,
+        });
+      }
+    }
   }
 
   /**

@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Injectable,
   NotFoundException,
+  type MessageEvent,
 } from '@nestjs/common';
 import {
   OrderChannel,
@@ -9,9 +10,21 @@ import {
   OrderRoundOrigin,
   OrderRoundStatus,
   OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
   Prisma,
 } from '@prisma/client';
 import { randomBytes } from 'node:crypto';
+import {
+  EMPTY,
+  filter,
+  from,
+  interval,
+  map,
+  merge,
+  switchMap,
+  type Observable,
+} from 'rxjs';
 
 import { OrdersService } from '../orders/orders.service';
 import { OrdersEventsService } from '../orders/orders.events';
@@ -126,6 +139,10 @@ export class PublicOrderService {
       throw new NotFoundException('Cliente no encontrado');
     }
 
+    if (!dto.customerPhone?.trim() && !customer?.phone) {
+      throw new BadRequestException('Escribe un teléfono de contacto');
+    }
+
     await this.assertItemsArePublic(
       table.organizationId,
       dto.items.map((item) => item.itemId),
@@ -181,13 +198,20 @@ export class PublicOrderService {
         await tx.orderTable.create({
           data: { orderId, tableId: table.id, isPrimary: true },
         });
-      } else if (customer?.id || dto.customerName?.trim()) {
+      } else if (
+        customer?.id ||
+        dto.customerName?.trim() ||
+        dto.customerPhone?.trim()
+      ) {
         await tx.order.update({
           where: { id: orderId },
           data: {
             ...(customer?.id ? { customerId: customer.id } : {}),
             ...(dto.customerName?.trim()
               ? { customerName: dto.customerName.trim() }
+              : {}),
+            ...(dto.customerPhone?.trim()
+              ? { customerPhone: dto.customerPhone.trim() }
               : {}),
           },
         });
@@ -272,6 +296,9 @@ export class PublicOrderService {
           select: {
             taxRate: true,
             pricesIncludeTax: true,
+            transferEnabled: true,
+            transferClabe: true,
+            transferAccountHolder: true,
             digitalMenuSettings: {
               select: {
                 enabled: true,
@@ -308,6 +335,47 @@ export class PublicOrderService {
       throw new BadRequestException('Escribe un teléfono de contacto');
     }
 
+    const connection = await this.prisma.mercadoPagoConnection.findUnique({
+      where: { organizationId: branch.organizationId },
+      select: { status: true, expiresAt: true },
+    });
+
+    const onlinePaymentAvailable = Boolean(
+      connection &&
+        connection.status === 'ACTIVE' &&
+        connection.expiresAt.getTime() > Date.now(),
+    );
+    const transferAvailable = Boolean(
+      branch.organization.transferEnabled &&
+        branch.organization.transferClabe &&
+        branch.organization.transferAccountHolder,
+    );
+    const paymentMethod =
+      dto.paymentMethod ??
+      (onlinePaymentAvailable
+        ? 'ONLINE'
+        : transferAvailable
+          ? 'TRANSFER'
+          : null);
+
+    if (!paymentMethod) {
+      throw new BadRequestException(
+        'Este negocio no tiene un método de pago en línea disponible.',
+      );
+    }
+
+    if (paymentMethod === 'ONLINE' && !onlinePaymentAvailable) {
+      throw new BadRequestException(
+        'El pago con Mercado Pago no está disponible en este momento.',
+      );
+    }
+
+    if (paymentMethod === 'TRANSFER' && !transferAvailable) {
+      throw new BadRequestException(
+        'La transferencia bancaria no está disponible en este momento.',
+      );
+    }
+
     if (dto.idempotencyKey) {
       const existing = await this.prisma.orderRound.findUnique({
         where: { idempotencyKey: dto.idempotencyKey },
@@ -315,6 +383,7 @@ export class PublicOrderService {
           id: true,
           publicToken: true,
           orderId: true,
+          status: true,
           order: {
             select: {
               total: true,
@@ -341,7 +410,7 @@ export class PublicOrderService {
           tableNumber: null,
           mode,
           total: Number(existing.order.total),
-          status: OrderRoundStatus.AWAITING_CONFIRMATION,
+          status: existing.status,
           duplicated: true,
         };
       }
@@ -356,6 +425,10 @@ export class PublicOrderService {
 
     if (customerId && !customer) {
       throw new NotFoundException('Cliente no encontrado');
+    }
+
+    if (!dto.customerPhone?.trim() && !customer?.phone) {
+      throw new BadRequestException('Escribe un teléfono de contacto');
     }
 
     await this.assertItemsArePublic(
@@ -416,7 +489,7 @@ export class PublicOrderService {
       const round = await tx.orderRound.create({
         data: {
           orderId: order.id,
-          status: OrderRoundStatus.AWAITING_CONFIRMATION,
+          status: OrderRoundStatus.PENDING_PAYMENT,
           origin: OrderRoundOrigin.CUSTOMER_WEB,
           customerId: customer?.id ?? null,
           publicToken,
@@ -434,25 +507,33 @@ export class PublicOrderService {
         select: { total: true },
       });
 
+      if (paymentMethod === 'TRANSFER') {
+        await tx.payment.create({
+          data: {
+            organizationId: branch.organizationId,
+            branchId: branch.id,
+            orderId: order.id,
+            method: PaymentMethod.TRANSFER,
+            amount: saved.total,
+            status: PaymentStatus.PENDING,
+            idempotencyKey: `public:${publicToken}:transfer`,
+            provider: 'transfer',
+            providerStatus: 'awaiting_transfer',
+            reference: `PEDIDO ${publicToken.slice(0, 8).toUpperCase()}`,
+          },
+        });
+      }
+
       return {
         orderId: order.id,
         roundId: round.id,
         publicToken,
         tableNumber: null,
         mode,
+        paymentMethod,
         total: Number(saved.total),
-        status: OrderRoundStatus.AWAITING_CONFIRMATION,
+        status: OrderRoundStatus.PENDING_PAYMENT,
       };
-    });
-
-    this.events.publish({
-      type: 'ROUND_PENDING_CONFIRMATION',
-      organizationId: branch.organizationId,
-      branchId: branch.id,
-      orderId: result.orderId,
-      roundId: result.roundId,
-      status: OrderRoundStatus.AWAITING_CONFIRMATION,
-      tableNumber: null,
     });
 
     return result;
@@ -461,8 +542,8 @@ export class PublicOrderService {
   /**
    * Crea (o reutiliza) el link de Checkout Pro de una comanda pública.
    *
-   * El pago es independiente de la confirmación del mesero: el pedido sigue
-   * en `AWAITING_CONFIRMATION` y el webhook solo concilia el dinero.
+   * El pedido sigue en `PENDING_PAYMENT` hasta que el webhook confirma el
+   * cobro; entonces la ronda pasa a la bandeja del POS.
    */
   async createPaymentLink(publicToken: string) {
     const round = await this.prisma.orderRound.findUnique({
@@ -495,6 +576,25 @@ export class PublicOrderService {
       throw new BadRequestException('El pedido no tiene un negocio válido');
     }
 
+    const transfer = await this.prisma.payment.findFirst({
+      where: {
+        orderId: round.order.id,
+        method: PaymentMethod.TRANSFER,
+        status: { in: [PaymentStatus.PENDING, PaymentStatus.CONFIRMED] },
+      },
+      select: { status: true },
+    });
+
+    if (transfer) {
+      if (transfer.status === PaymentStatus.CONFIRMED) {
+        return { paid: true, paymentId: null, checkoutUrl: null };
+      }
+
+      throw new BadRequestException(
+        'Este pedido se paga por transferencia bancaria',
+      );
+    }
+
     return this.links.createPublicLink({
       organizationId: round.order.organizationId,
       orderId: round.order.id,
@@ -502,6 +602,35 @@ export class PublicOrderService {
       amount: Number(round.order.total),
       label: `Pedido ${publicToken.slice(0, 6)}`,
     });
+  }
+
+  /** Cambios de la ronda en tiempo real para el seguimiento público. */
+  stream(publicToken: string): Observable<MessageEvent> {
+    return from(
+      this.prisma.orderRound.findUnique({
+        where: { publicToken },
+        select: { orderId: true },
+      }),
+    ).pipe(
+      switchMap((round) =>
+        round
+          ? merge(
+              this.events.stream.pipe(
+                filter((event) => event.orderId === round.orderId),
+                map(
+                  (event) =>
+                    ({
+                      data: { type: event.type, at: event.at },
+                    }) as MessageEvent,
+                ),
+              ),
+              interval(25_000).pipe(
+                map(() => ({ data: { type: 'ping' } }) as MessageEvent),
+              ),
+            )
+          : EMPTY,
+      ),
+    );
   }
 
   async tracking(publicToken: string) {
@@ -524,16 +653,25 @@ export class PublicOrderService {
             deliveryAddress: true,
             organizationId: true,
             branchId: true,
+            organization: {
+              select: {
+                transferClabe: true,
+                transferBank: true,
+                transferAccountHolder: true,
+                transferInstructions: true,
+              },
+            },
             payments: {
-              where: { method: 'MERCADO_PAGO_LINK' },
               orderBy: { createdAt: 'desc' },
               take: 1,
               select: {
                 id: true,
+                method: true,
                 status: true,
                 providerCheckoutUrl: true,
                 amount: true,
                 paidAt: true,
+                reference: true,
               },
             },
           },
@@ -589,12 +727,29 @@ export class PublicOrderService {
       payment: round.order.payments[0]
         ? {
             id: round.order.payments[0].id,
+            method: round.order.payments[0].method,
             status: round.order.payments[0].status,
             checkoutUrl: round.order.payments[0].providerCheckoutUrl,
             amount: Number(round.order.payments[0].amount),
             paidAt: round.order.payments[0].paidAt,
           }
         : null,
+      transfer:
+        round.order.payments[0]?.method === PaymentMethod.TRANSFER
+          ? {
+              clabe: round.order.organization?.transferClabe ?? null,
+              bank: round.order.organization?.transferBank ?? null,
+              accountHolder:
+                round.order.organization?.transferAccountHolder ?? null,
+              instructions:
+                round.order.organization?.transferInstructions ?? null,
+              reference:
+                round.order.payments[0].reference ??
+                `PEDIDO ${publicToken.slice(0, 8).toUpperCase()}`,
+              amount: Number(round.order.payments[0].amount),
+              status: round.order.payments[0].status,
+            }
+          : null,
       items: round.items.map((item) => ({
         id: item.id,
         name: item.itemName,
@@ -614,6 +769,81 @@ export class PublicOrderService {
         })),
       })),
     };
+  }
+
+  /**
+   * Resumen de varias comandas por token, en el orden recibido.
+   *
+   * Se usa en `/mi/orders` para mostrar los pedidos guest guardados en la
+   * cookie del navegador sin repetir una petición por pedido.
+   */
+  async trackMany(tokens: string[]) {
+    const unique = [...new Set(tokens)].slice(0, 20);
+    if (unique.length === 0) return [];
+
+    const rounds = await this.prisma.orderRound.findMany({
+      where: { publicToken: { in: unique } },
+      select: {
+        publicToken: true,
+        status: true,
+        createdAt: true,
+        estimatedMinutes: true,
+        items: {
+          orderBy: { id: 'asc' },
+          select: {
+            itemName: true,
+            variantName: true,
+            quantity: true,
+            subtotal: true,
+          },
+        },
+        order: {
+          select: {
+            id: true,
+            tableNumber: true,
+            status: true,
+            total: true,
+            channel: true,
+            isTakeaway: true,
+            deliveryAddress: true,
+            payments: {
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+              select: { method: true, status: true },
+            },
+          },
+        },
+      },
+    });
+
+    const byToken = new Map(rounds.map((round) => [round.publicToken, round]));
+
+    return unique.flatMap((token) => {
+      const round = byToken.get(token);
+      if (!round) return [];
+
+      return [
+        {
+          token,
+          status: round.status,
+          createdAt: round.createdAt,
+          estimatedMinutes: round.estimatedMinutes,
+          total: Number(round.order.total),
+          tableNumber: round.order.tableNumber,
+          channel: round.order.channel,
+          isTakeaway: round.order.isTakeaway,
+          deliveryAddress: round.order.deliveryAddress,
+          items: round.items.map((item) => ({
+            name: item.itemName,
+            variant: item.variantName,
+            quantity: item.quantity,
+            total: Number(item.subtotal),
+          })),
+          paymentStatus: round.order.payments[0]?.status ?? null,
+          paymentMethod: round.order.payments[0]?.method ?? null,
+        },
+      ];
+    });
   }
 
   async cancel(publicToken: string) {

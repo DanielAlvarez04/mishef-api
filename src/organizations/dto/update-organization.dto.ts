@@ -50,6 +50,34 @@ export class UpdateOrganizationDto {
   @MaxLength(200)
   address?: string | null;
 
+  /** Habilita pagos por transferencia bancaria en el menú público. */
+  @IsOptional()
+  @IsBoolean()
+  transferEnabled?: boolean;
+
+  /** CLABE interbancaria de 18 dígitos. */
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d{18}$/, {
+    message: 'La CLABE debe tener exactamente 18 dígitos',
+  })
+  transferClabe?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  transferBank?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(120)
+  transferAccountHolder?: string | null;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  transferInstructions?: string | null;
+
   /** Latitud en grados decimales (-90 a 90). */
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 7 })

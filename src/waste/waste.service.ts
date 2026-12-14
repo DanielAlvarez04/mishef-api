@@ -11,16 +11,18 @@ import {
   toMoney,
 } from '../common/units';
 import {
+  DOWNLOAD_URL_EXPIRES_IN,
   IMAGE_CONTENT_TYPES,
   buildTempObjectKey,
   deleteR2Object,
   getR2Object,
   isTempObjectKey,
   maxUploadBytes,
-  presignPutUrl,
+  presignGetUrl,
+  presignPrivatePutUrl,
   type ImageContentType,
 } from '../uploads/r2';
-import { imageFallbackUrl } from '../uploads/image-assets';
+import { imageMainObjectKey } from '../uploads/image-assets';
 import {
   storeOptimizedImage,
   type StoredImage,
@@ -67,7 +69,7 @@ export class WasteService {
 
     return {
       key,
-      uploadUrl: await presignPutUrl(key, type),
+      uploadUrl: await presignPrivatePutUrl(key, type),
     };
   }
 
@@ -227,7 +229,7 @@ export class WasteService {
         throw new BadRequestException('La foto no pertenece a este negocio');
       }
 
-      const buffer = await getR2Object(photoInputKey);
+      const buffer = await getR2Object(photoInputKey, 'private');
 
       if (!buffer) {
         throw new BadRequestException(
@@ -238,25 +240,29 @@ export class WasteService {
       const maxBytes = maxUploadBytes();
 
       if (buffer.length > maxBytes) {
-        await deleteR2Object(photoInputKey);
+        await deleteR2Object(photoInputKey, 'private');
         throw new BadRequestException(
           `La foto supera el máximo de ${Math.round(maxBytes / 1024 / 1024)} MB`,
         );
       }
 
       try {
-        // Igual que el catálogo: se generan AVIF/JPEG 640 y 1280. El original
-        // temporal se borra siempre, incluso si la optimización falla.
-        photo = await storeOptimizedImage(`${organizationId}/waste`, buffer);
+        // Igual que el catálogo: se generan AVIF/JPEG 640 y 1280, pero en el
+        // bucket privado. El original temporal se borra siempre.
+        photo = await storeOptimizedImage(
+          `${organizationId}/waste`,
+          buffer,
+          'private',
+        );
       } finally {
-        await deleteR2Object(photoInputKey);
+        await deleteR2Object(photoInputKey, 'private');
       }
 
       try {
         await this.storage.assertWithinLimit(organizationId, photo.bytes);
       } catch (error) {
         // La imagen recién escrita no se ha contado: se borra sin descontar.
-        await this.storage.releaseImage(null, photo.key);
+        await this.storage.releaseImage(null, photo.key, 'private');
         throw error;
       }
 
@@ -280,13 +286,15 @@ export class WasteService {
           note: dto.note?.trim() || null,
           cost,
           photoKey: photo?.key ?? null,
-          photoUrl: photo ? imageFallbackUrl(photo.assets) : null,
+          // La foto es privada: la URL firmada se calcula al leer, nunca se
+          // persiste un enlace público.
+          photoUrl: null,
           userId,
         },
       });
     } catch (error) {
       // Sin registro no hay quien referencie la imagen: se borra.
-      if (photo) await this.storage.releaseImage(null, photo.key);
+      if (photo) await this.storage.releaseImage(null, photo.key, 'private');
       throw error;
     }
 
@@ -294,9 +302,21 @@ export class WasteService {
 
     return {
       ...waste,
+      photoUrl: await this.privatePhotoUrl(photo?.key ?? null),
       quantity: waste.quantity.toString(),
       cost: waste.cost.toString(),
     };
+  }
+
+  /** URL firmada de la variante JPEG más grande de una foto de merma. */
+  private async privatePhotoUrl(key: string | null): Promise<string | null> {
+    if (!key) return null;
+
+    const mainKey = imageMainObjectKey(key) ?? key;
+
+    return presignGetUrl(mainKey, DOWNLOAD_URL_EXPIRES_IN, 'private').catch(
+      () => null,
+    );
   }
 
   /**
@@ -344,6 +364,7 @@ export class WasteService {
         reason: true,
         note: true,
         cost: true,
+        photoKey: true,
         photoUrl: true,
         createdAt: true,
         user: { select: { id: true, name: true, username: true } },
@@ -353,22 +374,29 @@ export class WasteService {
     const byReason = new Map<WasteReason, { count: number; cost: number }>();
     let total = 0;
 
-    const items = wastes.map((waste) => {
-      const cost = Number(waste.cost);
-      total += cost;
+    const items = await Promise.all(
+      wastes.map(async (waste) => {
+        const cost = Number(waste.cost);
+        total += cost;
 
-      const row = byReason.get(waste.reason) ?? { count: 0, cost: 0 };
-      row.count += 1;
-      row.cost += cost;
-      byReason.set(waste.reason, row);
+        const row = byReason.get(waste.reason) ?? { count: 0, cost: 0 };
+        row.count += 1;
+        row.cost += cost;
+        byReason.set(waste.reason, row);
 
-      return {
-        ...waste,
-        quantity: waste.quantity.toString(),
-        cost: round2(cost),
-        createdAt: waste.createdAt.toISOString(),
-      };
-    });
+        const { photoKey, ...rowData } = waste;
+
+        return {
+          ...rowData,
+          photoUrl: photoKey
+            ? await this.privatePhotoUrl(photoKey)
+            : waste.photoUrl,
+          quantity: waste.quantity.toString(),
+          cost: round2(cost),
+          createdAt: waste.createdAt.toISOString(),
+        };
+      }),
+    );
 
     return {
       items,

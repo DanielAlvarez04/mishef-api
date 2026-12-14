@@ -9,6 +9,7 @@ import {
   deleteR2Object,
   getR2Object,
   maxUploadBytes,
+  presignGetUrl,
 } from '../uploads/r2';
 import { storeOptimizedImage } from '../uploads/image-storage';
 import { WasteService } from './waste.service';
@@ -21,6 +22,7 @@ jest.mock('../uploads/r2', () => {
     getR2Object: jest.fn(),
     deleteR2Object: jest.fn(),
     maxUploadBytes: jest.fn(() => 5 * 1024 * 1024),
+    presignGetUrl: jest.fn(),
   };
 });
 
@@ -32,10 +34,12 @@ const getMock = getR2Object as jest.Mock;
 const deleteMock = deleteR2Object as jest.Mock;
 const optimizeMock = storeOptimizedImage as jest.Mock;
 const maxMock = maxUploadBytes as jest.Mock;
+const getUrlMock = presignGetUrl as jest.Mock;
 
 beforeEach(() => {
   jest.clearAllMocks();
   maxMock.mockReturnValue(5 * 1024 * 1024);
+  getUrlMock.mockResolvedValue('https://signed.test/photo.jpg');
 });
 
 function build() {
@@ -318,7 +322,7 @@ describe('WasteService — foto optimizada y cuota', () => {
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
 
-    expect(deleteMock).toHaveBeenCalledWith(tempKey);
+    expect(deleteMock).toHaveBeenCalledWith(tempKey, 'private');
     expect(prisma.waste.create).not.toHaveBeenCalled();
   });
 
@@ -340,7 +344,11 @@ describe('WasteService — foto optimizada y cuota', () => {
       }),
     ).rejects.toBeInstanceOf(PayloadTooLargeException);
 
-    expect(storage.releaseImage).toHaveBeenCalledWith(null, stored.key);
+    expect(storage.releaseImage).toHaveBeenCalledWith(
+      null,
+      stored.key,
+      'private',
+    );
     expect(prisma.waste.create).not.toHaveBeenCalled();
   });
 
@@ -357,18 +365,22 @@ describe('WasteService — foto optimizada y cuota', () => {
       photoKey: tempKey,
     });
 
-    expect(optimizeMock).toHaveBeenCalledWith('org1/waste', buffer);
-    expect(deleteMock).toHaveBeenCalledWith(tempKey);
-    expect(result.photoKey).toBe(stored.key);
-    expect(result.photoUrl).toBe(
-      'https://img.test/org1/waste/hash-1000.jpg',
+    expect(optimizeMock).toHaveBeenCalledWith('org1/waste', buffer, 'private');
+    expect(deleteMock).toHaveBeenCalledWith(tempKey, 'private');
+    expect(getMock).toHaveBeenCalledWith(tempKey, 'private');
+    expect(getUrlMock).toHaveBeenCalledWith(
+      'org1/waste/hash-1000x1000-1000.jpg',
+      expect.any(Number),
+      'private',
     );
+    expect(result.photoKey).toBe(stored.key);
+    expect(result.photoUrl).toBe('https://signed.test/photo.jpg');
     expect(storage.assertWithinLimit).toHaveBeenCalledWith('org1', 2048);
     expect(storage.add).toHaveBeenCalledWith('org1', 2048);
 
     const data = prisma.waste.create.mock.calls[0][0].data;
     expect(data.photoKey).toBe(stored.key);
-    expect(data.photoUrl).toBe('https://img.test/org1/waste/hash-1000.jpg');
+    expect(data.photoUrl).toBeNull();
   });
 
   it('borra el temporal aunque la optimización falle', async () => {
@@ -386,7 +398,7 @@ describe('WasteService — foto optimizada y cuota', () => {
       }),
     ).rejects.toThrow('sharp falló');
 
-    expect(deleteMock).toHaveBeenCalledWith(tempKey);
+    expect(deleteMock).toHaveBeenCalledWith(tempKey, 'private');
     expect(prisma.waste.create).not.toHaveBeenCalled();
   });
 });

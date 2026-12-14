@@ -16,10 +16,10 @@ import { OpenAiCompatibleClient } from '../intel/providers/openai-compatible.cli
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import {
+  buildTicketObjectKey,
   getR2Object,
   presignGetUrl,
-  presignPutUrl,
-  buildTicketObjectKey,
+  presignPrivatePutUrl,
   type ImageContentType,
 } from '../uploads/r2';
 import {
@@ -234,7 +234,7 @@ export class FinanceReceiptService {
     return {
       key,
       contentType,
-      uploadUrl: await presignPutUrl(key, contentType),
+      uploadUrl: await presignPrivatePutUrl(key, contentType),
     };
   }
 
@@ -333,7 +333,7 @@ export class FinanceReceiptService {
     await this.assertQuota(organizationId);
 
     try {
-      const original = await getR2Object(dto.documentKey);
+      const original = await getR2Object(dto.documentKey, 'private');
 
       if (!original) {
         throw new BadRequestException('No se pudo leer el archivo de R2');
@@ -443,7 +443,7 @@ export class FinanceReceiptService {
     });
 
     try {
-      const original = await getR2Object(document.r2Key);
+      const original = await getR2Object(document.r2Key, 'private');
 
       if (!original) {
         throw new BadRequestException('No se pudo leer el archivo de R2');

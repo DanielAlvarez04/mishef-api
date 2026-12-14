@@ -1,4 +1,4 @@
-import { Controller, Get, Param, Query } from '@nestjs/common';
+import { Controller, Get, Param, Query, Sse } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 
@@ -24,6 +24,12 @@ export class PublicMenuController {
     @Query('branch') branch?: string,
   ) {
     return this.menu.menu({ host, slug, branch });
+  }
+
+  @ApiOperation({ summary: 'Cambios del menú público en tiempo real (SSE)' })
+  @Sse('menu/stream')
+  stream(@Query('host') host?: string, @Query('slug') slug?: string) {
+    return this.menu.stream({ host, slug });
   }
 
   @ApiOperation({ summary: 'Detalle pedible de un artículo público' })

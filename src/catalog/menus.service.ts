@@ -9,6 +9,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { isEmptyPatch, sameJson } from '../common/patch';
 import { normalizeGroupColors } from '../common/group-colors';
 import { globalMenuIsFresh, markGlobalMenuSynced } from './global-menu-cache';
+import { PublicMenuEventsService } from '../public/public-events.service';
 import {
   CreateMenuDto,
   MenuItemInputDto,
@@ -108,7 +109,10 @@ export function menuIsAvailableNow(
 export class MenusService {
   private readonly trendingCache = new Map<string, TrendingCacheEntry>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly publicEvents: PublicMenuEventsService,
+  ) {}
 
   /**
    * Artículos más vendidos en pedidos cobrados de la ventana reciente.
@@ -216,10 +220,9 @@ export class MenusService {
         id: true,
         name: true,
         isCombo: true,
-        sortOrder: true,
         category: { select: { name: true } },
       },
-      orderBy: [{ isCombo: 'desc' }, { sortOrder: 'asc' }, { name: 'asc' }],
+      orderBy: { name: 'asc' },
     });
 
     if (items.length === 0) return;
@@ -249,8 +252,8 @@ export class MenusService {
     );
 
     // Combos siempre primero; el resto en orden alfabético (incluido
-    // «Sin categoría»). Así el POS muestra primero la sección de combos y
-    // después las categorías, sin depender del `sortOrder` de la categoría.
+    // «Sin categoría»). Dentro de cada grupo los artículos también van
+    // alfabéticos, sin depender de `Item.sortOrder`.
     const sortedGroups = [
       ...new Set([
         ...categoryNames,
@@ -271,8 +274,8 @@ export class MenusService {
 
       return (
         leftGroup - rightGroup ||
-        left.sortOrder - right.sortOrder ||
-        left.name.localeCompare(right.name, 'es')
+        left.name.localeCompare(right.name, 'es', { sensitivity: 'base' }) ||
+        left.id.localeCompare(right.id)
       );
     });
 
@@ -389,6 +392,8 @@ export class MenusService {
         include: menuInclude,
       });
 
+      this.publicEvents.publish(organizationId);
+
       return this.withAvailability(menu);
     } catch (error) {
       this.rethrowUnique(error, 'Ya existe un menú con ese nombre');
@@ -495,6 +500,8 @@ export class MenusService {
       }
     });
 
+    this.publicEvents.publish(organizationId);
+
     return this.findOne(organizationId, menu.id);
   }
 
@@ -505,6 +512,8 @@ export class MenusService {
       where: { id: menu.id },
       data: { isActive: false },
     });
+
+    this.publicEvents.publish(organizationId);
 
     return this.findOne(organizationId, menu.id);
   }
@@ -562,6 +571,8 @@ export class MenusService {
       include: menuInclude,
     });
 
+    this.publicEvents.publish(organizationId);
+
     return this.withAvailability(copy);
   }
 
@@ -576,6 +587,8 @@ export class MenusService {
     }
 
     await this.prisma.menu.delete({ where: { id: menu.id } });
+
+    this.publicEvents.publish(organizationId);
 
     return { id: menu.id, deleted: true };
   }
@@ -604,6 +617,8 @@ export class MenusService {
     await this.prisma.$transaction(async (tx) => {
       await this.syncItems(tx, menu.id, normalized);
     });
+
+    this.publicEvents.publish(organizationId);
 
     return this.findOne(organizationId, menu.id);
   }

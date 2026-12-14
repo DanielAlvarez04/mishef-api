@@ -12,6 +12,7 @@ function build() {
     auditLog: { create: jest.fn().mockResolvedValue({}) },
   };
   const events = { publish: jest.fn() };
+  const pendingOrders = { autoConfirmPaid: jest.fn() };
   const splits = {
     assertPaymentFits: jest.fn(),
     recomputeStatus: jest.fn().mockResolvedValue(undefined),
@@ -23,6 +24,7 @@ function build() {
   const service = new PaymentsService(
     prisma as never,
     events as never,
+    pendingOrders as never,
     splits as never,
     {} as never, // groups
     analytics as never,

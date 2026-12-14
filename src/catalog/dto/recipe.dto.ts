@@ -114,6 +114,19 @@ export class RecipeVariantInputDto {
   @Min(0)
   manualCost?: number | null;
 
+  /** Descripción propia; `null` hereda la del artículo. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  description?: string | null;
+
+  /** Minutos de preparación; `null` hereda los del artículo. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(180)
+  prepMinutes?: number | null;
+
   @IsOptional()
   @IsInt()
   @Min(0)

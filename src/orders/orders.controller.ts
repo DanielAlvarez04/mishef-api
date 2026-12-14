@@ -128,6 +128,34 @@ export class OrdersController {
     return this.pendingOrders.list(user.organizationId!, branchId);
   }
 
+  @ApiOperation({ summary: 'Transferencias pendientes de verificar' })
+  @RequirePermissions('payments:confirm')
+  @Get('pending-transfers')
+  pendingTransfers(
+    @CurrentUser() user: JwtUser,
+    @CurrentBranch() branchId: string | null,
+  ) {
+    return this.pendingOrders.pendingTransfers(user.organizationId!, branchId);
+  }
+
+  @ApiOperation({ summary: 'Rechazar un pedido con transferencia pendiente' })
+  @RequirePermissions('payments:confirm')
+  @Post(':id/rounds/:roundId/reject-transfer')
+  rejectTransfer(
+    @CurrentUser() user: JwtUser,
+    @Param('id') id: string,
+    @Param('roundId') roundId: string,
+    @Body() body: { reason?: string },
+  ) {
+    return this.pendingOrders.rejectTransfer(
+      user.organizationId!,
+      user.sub,
+      id,
+      roundId,
+      body.reason ?? '',
+    );
+  }
+
   @ApiOperation({ summary: 'Confirmar una comanda del QR y enviarla a cocina' })
   @RequirePermissions('orders:send')
   @Post(':id/rounds/:roundId/confirm')

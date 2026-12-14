@@ -382,6 +382,12 @@ model Organization {
   logoReceiptKey      String?
   /// Dirección escrita del negocio (para el ticket y el menú público).
   address             String?
+  /// Datos para recibir transferencias bancarias desde el menú público.
+  transferEnabled       Boolean @default(false)
+  transferClabe         String?
+  transferBank          String?
+  transferAccountHolder String?
+  transferInstructions  String?
   /// Coordenadas del negocio. Sirven para el mapa y las funciones por cercanía.
   latitude            Decimal?           @db.Decimal(10, 7)
   longitude           Decimal?           @db.Decimal(10, 7)
@@ -1185,6 +1191,10 @@ model ItemVariant {
   recipeFactor    Decimal  @default(1) @db.Decimal(6, 3)
   /// Costo manual de esta presentación cuando no hay receta activa.
   manualCost      Decimal? @db.Decimal(12, 2)
+  /// Descripción propia de la presentación. `null` = hereda la del artículo.
+  description     String?
+  /// Minutos de preparación propios. `null` = hereda los del artículo.
+  prepMinutes     Int?
   /// Imagen propia de la presentación. Si falta, se usa la del artículo.
   imageKey        String?
   imageUrl        String?

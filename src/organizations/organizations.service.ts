@@ -98,6 +98,11 @@ export class OrganizationsService {
         ? publicUrlForKey(organization.logoReceiptKey)
         : null,
       address: organization.address ?? null,
+      transferEnabled: organization.transferEnabled,
+      transferClabe: organization.transferClabe ?? null,
+      transferBank: organization.transferBank ?? null,
+      transferAccountHolder: organization.transferAccountHolder ?? null,
+      transferInstructions: organization.transferInstructions ?? null,
       latitude: organization.latitude?.toString() ?? null,
       longitude: organization.longitude?.toString() ?? null,
       isActive: organization.isActive,
@@ -974,6 +979,11 @@ export class OrganizationsService {
       theme?: string;
       logoUrl?: string | null;
       address?: string | null;
+      transferEnabled?: boolean;
+      transferClabe?: string | null;
+      transferBank?: string | null;
+      transferAccountHolder?: string | null;
+      transferInstructions?: string | null;
       latitude?: Prisma.Decimal | null;
       longitude?: Prisma.Decimal | null;
       businessType?: string;
@@ -1038,6 +1048,60 @@ export class OrganizationsService {
       const address = dto.address?.trim() || null;
       if (address !== (current.address ?? null)) {
         data.address = address;
+      }
+    }
+
+    const transferClabe =
+      dto.transferClabe !== undefined
+        ? dto.transferClabe?.trim() || null
+        : current.transferClabe;
+    const transferAccountHolder =
+      dto.transferAccountHolder !== undefined
+        ? dto.transferAccountHolder?.trim() || null
+        : current.transferAccountHolder;
+    const transferEnabled =
+      dto.transferEnabled !== undefined
+        ? dto.transferEnabled
+        : current.transferEnabled;
+
+    if (transferEnabled && (!transferClabe || !transferAccountHolder)) {
+      throw new BadRequestException(
+        'Para activar transferencias indica la CLABE y el titular de la cuenta',
+      );
+    }
+
+    if (
+      dto.transferEnabled !== undefined &&
+      dto.transferEnabled !== current.transferEnabled
+    ) {
+      data.transferEnabled = dto.transferEnabled;
+    }
+
+    if (
+      dto.transferClabe !== undefined &&
+      transferClabe !== (current.transferClabe ?? null)
+    ) {
+      data.transferClabe = transferClabe;
+    }
+
+    if (dto.transferBank !== undefined) {
+      const transferBank = dto.transferBank?.trim() || null;
+      if (transferBank !== (current.transferBank ?? null)) {
+        data.transferBank = transferBank;
+      }
+    }
+
+    if (
+      dto.transferAccountHolder !== undefined &&
+      transferAccountHolder !== (current.transferAccountHolder ?? null)
+    ) {
+      data.transferAccountHolder = transferAccountHolder;
+    }
+
+    if (dto.transferInstructions !== undefined) {
+      const transferInstructions = dto.transferInstructions?.trim() || null;
+      if (transferInstructions !== (current.transferInstructions ?? null)) {
+        data.transferInstructions = transferInstructions;
       }
     }
 
@@ -1124,6 +1188,11 @@ export class OrganizationsService {
       theme: organization.theme ?? 'default',
       logoUrl: organization.logoUrl ?? null,
       address: organization.address ?? null,
+      transferEnabled: organization.transferEnabled,
+      transferClabe: organization.transferClabe ?? null,
+      transferBank: organization.transferBank ?? null,
+      transferAccountHolder: organization.transferAccountHolder ?? null,
+      transferInstructions: organization.transferInstructions ?? null,
       latitude: organization.latitude?.toString() ?? null,
       longitude: organization.longitude?.toString() ?? null,
       isActive: organization.isActive,
