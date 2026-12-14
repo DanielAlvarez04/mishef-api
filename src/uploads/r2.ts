@@ -5,6 +5,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -362,6 +363,75 @@ export async function deleteR2Object(
   } catch {
     // Se ignora: el objeto huérfano se puede limpiar con una regla de ciclo de vida.
   }
+}
+
+export interface R2ListedObject {
+  key: string;
+  size: number;
+  lastModified: Date | null;
+}
+
+/** Prefijos de primer nivel de un bucket (normalmente `{org}/`). */
+export async function listR2TopLevelPrefixes(
+  bucket: R2BucketKind = 'public',
+): Promise<string[]> {
+  const prefixes: string[] = [];
+  let continuationToken: string | undefined;
+
+  do {
+    const page = await r2Client().send(
+      new ListObjectsV2Command({
+        Bucket: bucketName(bucket),
+        Delimiter: '/',
+        ContinuationToken: continuationToken,
+      }),
+    );
+
+    for (const prefix of page.CommonPrefixes ?? []) {
+      if (prefix.Prefix) prefixes.push(prefix.Prefix);
+    }
+
+    continuationToken = page.IsTruncated
+      ? page.NextContinuationToken
+      : undefined;
+  } while (continuationToken);
+
+  return prefixes;
+}
+
+/** Lista todos los objetos bajo un prefijo, paginando hasta el final. */
+export async function listR2Objects(
+  prefix: string,
+  bucket: R2BucketKind = 'public',
+): Promise<R2ListedObject[]> {
+  const objects: R2ListedObject[] = [];
+  let continuationToken: string | undefined;
+
+  do {
+    const page = await r2Client().send(
+      new ListObjectsV2Command({
+        Bucket: bucketName(bucket),
+        Prefix: prefix,
+        ContinuationToken: continuationToken,
+      }),
+    );
+
+    for (const item of page.Contents ?? []) {
+      if (!item.Key) continue;
+
+      objects.push({
+        key: item.Key,
+        size: item.Size ?? 0,
+        lastModified: item.LastModified ?? null,
+      });
+    }
+
+    continuationToken = page.IsTruncated
+      ? page.NextContinuationToken
+      : undefined;
+  } while (continuationToken);
+
+  return objects;
 }
 
 /**
