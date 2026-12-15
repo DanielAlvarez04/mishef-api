@@ -1,7 +1,9 @@
-import { Controller, Get, Param, Query, Sse } from '@nestjs/common';
+import { Controller, Get, Param, Query, Req, Res } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
+import type { Request, Response } from 'express';
 
+import { openSseStream } from '../common/sse';
 import { PublicMenuService } from './public-menu.service';
 
 /**
@@ -27,9 +29,14 @@ export class PublicMenuController {
   }
 
   @ApiOperation({ summary: 'Cambios del menú público en tiempo real (SSE)' })
-  @Sse('menu/stream')
-  stream(@Query('host') host?: string, @Query('slug') slug?: string) {
-    return this.menu.stream({ host, slug });
+  @Get('menu/stream')
+  stream(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Query('host') host?: string,
+    @Query('slug') slug?: string,
+  ): void {
+    openSseStream(req, res, this.menu.stream({ host, slug }));
   }
 
   @ApiOperation({ summary: 'Detalle pedible de un artículo público' })

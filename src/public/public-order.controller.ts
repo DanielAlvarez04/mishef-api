@@ -5,16 +5,17 @@ import {
   Param,
   Post,
   Req,
-  Sse,
+  Res,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
 
 import type { JwtCustomer } from '../auth/customer.types';
 import { OptionalCustomerGuard } from '../auth/guards/optional-customer.guard';
+import { openSseStream } from '../common/sse';
 import { TurnstileService } from '../common/turnstile.service';
 import {
   CreatePublicOrderDto,
@@ -55,9 +56,13 @@ export class PublicOrderController {
   }
 
   @ApiOperation({ summary: 'Seguimiento en tiempo real de una comanda (SSE)' })
-  @Sse(':token/stream')
-  stream(@Param('token') token: string) {
-    return this.orders.stream(token);
+  @Get(':token/stream')
+  stream(
+    @Param('token') token: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ): void {
+    openSseStream(req, res, this.orders.stream(token));
   }
 
   @ApiOperation({ summary: 'Seguimiento de una comanda pública' })

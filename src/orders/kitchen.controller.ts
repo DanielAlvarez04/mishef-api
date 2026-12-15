@@ -7,16 +7,18 @@ import {
   Patch,
   Post,
   Query,
-  Sse,
+  Req,
+  Res,
   UseGuards,
-  type MessageEvent,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { KitchenItemStatus } from '@prisma/client';
-import { EMPTY, filter, map, type Observable } from 'rxjs';
+import type { Request, Response } from 'express';
+import { EMPTY, filter, map } from 'rxjs';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentBranch } from '../common/decorators/current-branch.decorator';
+import { openSseStream } from '../common/sse';
 import { JwtUser } from '../auth/auth.service';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -175,22 +177,26 @@ export class KitchenController {
    * Los campos de filtrado no se envían al navegador.
    */
   @ApiOperation({ summary: 'Cambios de pedidos en tiempo real (SSE)' })
-  @Sse('stream')
+  @Get('stream')
   stream(
     @CurrentUser() user: JwtUser,
     @CurrentBranch() branchId: string | null,
-  ): Observable<MessageEvent> {
-    if (!user.organizationId) return EMPTY;
+    @Req() req: Request,
+    @Res() res: Response,
+  ): void {
+    const source = !user.organizationId
+      ? EMPTY
+      : this.events.stream.pipe(
+          filter(
+            (event: OrderEvent) =>
+              event.organizationId === user.organizationId &&
+              (!branchId || event.branchId === branchId),
+          ),
+          map(({ organizationId: _org, branchId: _branch, ...event }) => ({
+            data: event,
+          })),
+        );
 
-    return this.events.stream.pipe(
-      filter(
-        (event: OrderEvent) =>
-          event.organizationId === user.organizationId &&
-          (!branchId || event.branchId === branchId),
-      ),
-      map(({ organizationId: _org, branchId: _branch, ...event }) => {
-        return { data: event } as MessageEvent;
-      }),
-    );
+    openSseStream(req, res, source);
   }
 }

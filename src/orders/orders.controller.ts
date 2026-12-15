@@ -8,16 +8,18 @@ import {
   Patch,
   Post,
   Query,
-  Sse,
+  Req,
+  Res,
   UseGuards,
-  type MessageEvent,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { OrderStatus } from '@prisma/client';
-import { EMPTY, filter, map, type Observable } from 'rxjs';
+import type { Request, Response } from 'express';
+import { EMPTY, filter, map } from 'rxjs';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { CurrentBranch } from '../common/decorators/current-branch.decorator';
+import { openSseStream } from '../common/sse';
 import { JwtUser } from '../auth/auth.service';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -57,25 +59,29 @@ export class OrdersController {
    * identificadores de las rondas que envió desde ese dispositivo.
    */
   @ApiOperation({ summary: 'Avisos de pedidos listos en tiempo real (SSE)' })
-  @Sse('stream')
+  @Get('stream')
   stream(
     @CurrentUser() user: JwtUser,
     @CurrentBranch() branchId: string | null,
-  ): Observable<MessageEvent> {
-    if (!user.organizationId) return EMPTY;
+    @Req() req: Request,
+    @Res() res: Response,
+  ): void {
+    const source = !user.organizationId
+      ? EMPTY
+      : this.events.stream.pipe(
+          filter(
+            (event: OrderEvent) =>
+              event.organizationId === user.organizationId &&
+              (!branchId || !event.branchId || event.branchId === branchId) &&
+              event.type === 'ROUND_UPDATED' &&
+              event.notifyReady === true,
+          ),
+          map(({ organizationId: _org, branchId: _branch, ...event }) => ({
+            data: event,
+          })),
+        );
 
-    return this.events.stream.pipe(
-      filter(
-        (event: OrderEvent) =>
-          event.organizationId === user.organizationId &&
-          (!branchId || !event.branchId || event.branchId === branchId) &&
-          event.type === 'ROUND_UPDATED' &&
-          event.notifyReady === true,
-      ),
-      map(({ organizationId: _org, branchId: _branch, ...event }) => {
-        return { data: event } as MessageEvent;
-      }),
-    );
+    openSseStream(req, res, source);
   }
 
   @ApiOperation({ summary: 'Listar cuentas (pedidos) de la organización' })

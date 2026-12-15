@@ -10,6 +10,7 @@ import {
 import { Prisma } from '@prisma/client';
 import type { Request, Response } from 'express';
 import { JwtUser } from '../auth/auth.service';
+import { writeSseHeaders } from '../common/sse';
 import { PrismaService } from '../prisma/prisma.service';
 import { IntelChatDto, IntelFeedbackDto } from './dto/intel.dto';
 import { readIntelSettings } from './intel.config';
@@ -409,20 +410,14 @@ export class IntelService {
       },
     });
 
-    res.status(200);
-    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, no-transform');
-    res.setHeader('Connection', 'keep-alive');
-    // Evita que `compression` bufferice el stream; el SSE debe salir chunk a chunk.
-    res.setHeader('Content-Encoding', 'identity');
-    res.setHeader('X-Accel-Buffering', 'no');
-    res.flushHeaders?.();
+    writeSseHeaders(res);
 
     this.writeEvent(res, 'start', { conversationId: conversation.id });
 
     const heartbeat = setInterval(() => {
       this.writeRaw(res, ': ping\n\n');
     }, 15_000);
+    heartbeat.unref?.();
 
     const controller = new AbortController();
     const onClose = () => controller.abort();
