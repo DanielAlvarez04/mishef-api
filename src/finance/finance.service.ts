@@ -1329,11 +1329,20 @@ export class FinanceService {
 
     if (account?.type !== 'CASH') return;
 
+    const branch = scope.branchId
+      ? await this.prisma.branch.findFirst({
+          where: { id: scope.branchId, organizationId: scope.organizationId },
+          select: { cashMode: true },
+        })
+      : null;
+    const perCashier = branch?.cashMode === 'PER_CASHIER';
+
     const session = await this.prisma.cashSession.findFirst({
       where: {
         organizationId: scope.organizationId,
         ...(scope.branchId ? { branchId: scope.branchId } : {}),
         status: CashSessionStatus.OPEN,
+        ...(perCashier ? { openedById: userId } : {}),
       },
       orderBy: { openedAt: 'desc' },
     });

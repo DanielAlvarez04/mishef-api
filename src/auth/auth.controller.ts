@@ -3,6 +3,7 @@ import {
   Post,
   Patch,
   Delete,
+  Put,
   Body,
   Get,
   Query,
@@ -27,6 +28,12 @@ import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
+import {
+  QuickSwitchDto,
+  SetQuickSwitchPinDto,
+} from './dto/quick-switch.dto';
+import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
+import { RolesGuard } from '../common/guards/roles.guard';
 import { CompleteOnboardingDto } from './dto/complete-onboarding.dto';
 import {
   DisableTwoFactorDto,
@@ -372,6 +379,69 @@ export class AuthController {
     this.clearAuthCookies(res);
 
     return { ok: true };
+  }
+
+  @ApiOperation({ summary: 'Usuarios disponibles para cambio rápido' })
+  @Throttle({ default: { limit: 60, ttl: 60_000 } })
+  @UseGuards(JwtAuthGuard)
+  @Get('quick-switch/options')
+  quickSwitchOptions(@CurrentUser() user: JwtUser) {
+    return this.auth.quickSwitchOptions(user);
+  }
+
+  @ApiOperation({ summary: 'Cambiar de usuario con PIN en este dispositivo' })
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @Post('quick-switch')
+  async quickSwitch(
+    @CurrentUser() user: JwtUser,
+    @Body() dto: QuickSwitchDto,
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    const result = await this.auth.quickSwitchSession(
+      user,
+      dto.userId,
+      dto.pin,
+      this.metaFrom(req),
+    );
+
+    this.setAuthCookies(res, result.accessToken, result.refreshToken);
+
+    return { ok: true, user: result.user };
+  }
+
+  @ApiOperation({ summary: 'Definir mi PIN de acceso rápido' })
+  @UseGuards(JwtAuthGuard)
+  @Put('quick-switch/pin')
+  setQuickSwitchPin(
+    @CurrentUser() user: JwtUser,
+    @Body() dto: SetQuickSwitchPinDto,
+  ) {
+    return this.auth.setQuickSwitchPin(
+      user.organizationId,
+      user.sub,
+      dto.pin,
+    );
+  }
+
+  @ApiOperation({
+    summary: 'Definir el PIN de acceso rápido de un miembro (ADMIN)',
+  })
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @RequirePermissions('organization:manage')
+  @Put('quick-switch/pin/:userId')
+  setUserQuickSwitchPin(
+    @CurrentUser() user: JwtUser,
+    @Param('userId') userId: string,
+    @Body() dto: SetQuickSwitchPinDto,
+  ) {
+    return this.auth.setQuickSwitchPin(
+      user.organizationId,
+      userId,
+      dto.pin,
+    );
   }
 
   @ApiOperation({ summary: 'Obtener usuario autenticado' })

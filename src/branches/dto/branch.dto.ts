@@ -1,4 +1,4 @@
-import { TablePickerView } from '@prisma/client';
+import { CashMode, TablePickerView } from '@prisma/client';
 import {
   IsBoolean,
   IsEnum,
@@ -33,6 +33,11 @@ export class CreateBranchDto {
   @Min(0)
   @Max(100)
   defaultTipPercent?: number;
+
+  /** Modo de caja: compartida por sucursal o una caja por cajero. */
+  @IsOptional()
+  @IsEnum(CashMode)
+  cashMode?: CashMode;
 }
 
 export class UpdateBranchDto {
@@ -62,6 +67,11 @@ export class UpdateBranchDto {
   @IsOptional()
   @IsEnum(TablePickerView)
   tablePickerView?: TablePickerView;
+
+  /** Modo de caja: compartida por sucursal o una caja por cajero. */
+  @IsOptional()
+  @IsEnum(CashMode)
+  cashMode?: CashMode;
 
   @IsOptional()
   @IsBoolean()

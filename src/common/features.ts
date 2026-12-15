@@ -184,6 +184,10 @@ export const DEFAULT_FEATURES: Record<string, boolean> = Object.fromEntries(
   FEATURE_CATALOG.map((feature) => [feature.key, feature.default]),
 );
 
+export const ALL_FEATURES: Record<string, boolean> = Object.fromEntries(
+  FEATURE_CATALOG.map((feature) => [feature.key, true]),
+);
+
 export const FEATURE_KEYS = new Set(FEATURE_CATALOG.map((feature) => feature.key));
 
 /**
@@ -197,10 +201,26 @@ export const PROTECTED_FEATURE_KEYS: ReadonlySet<string> = new Set([
   'users',
 ]);
 
+/**
+ * Funciones de Intel y sus subfunciones. Solo el superadmin puede activarlas
+ * por negocio; los negocios no las ven como módulos configurables y el
+ * onboarding nunca las enciende.
+ */
+export const SUPERADMIN_ONLY_FEATURE_KEYS: ReadonlySet<string> = new Set([
+  'intel',
+  'intel.notifications',
+  'intel.anomalies',
+  'catalog.ai',
+]);
+
 /** Módulos que el negocio puede activar o desactivar después del onboarding. */
 export const MODULE_FEATURE_KEYS: readonly string[] = FEATURE_CATALOG
   .map((feature) => feature.key)
-  .filter((key) => !PROTECTED_FEATURE_KEYS.has(key));
+  .filter(
+    (key) =>
+      !PROTECTED_FEATURE_KEYS.has(key) &&
+      !SUPERADMIN_ONLY_FEATURE_KEYS.has(key),
+  );
 
 export const MODULE_FEATURE_KEY_SET = new Set(MODULE_FEATURE_KEYS);
 
@@ -221,12 +241,7 @@ export const GOAL_FEATURES: Record<string, readonly string[]> = {
   'reducción de mermas y desperdicios': ['waste'],
   'administración de sucursales': [],
   'organización del personal': ['attendance'],
-  'reportes y análisis del negocio': [
-    'reports',
-    'intel',
-    'intel.notifications',
-    'intel.anomalies',
-  ],
+  'reportes y análisis del negocio': ['reports'],
   otro: [],
 };
 

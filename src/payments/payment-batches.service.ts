@@ -279,6 +279,7 @@ export class PaymentBatchesService {
     const session = await this.payments.requireOpenSession(
       organizationId,
       group.branchId,
+      user.sub,
     );
 
     if (dto.tipRecipientId) {

@@ -150,6 +150,10 @@ const PASSWORD_RESET_TTL_MS = 60 * 60 * 1000; // 1 hora
 const TWO_FACTOR_TTL_MS = 10 * 60 * 1000; // 10 minutos
 const TWO_FACTOR_MAX_ATTEMPTS = 5;
 const TWO_FACTOR_RECOVERY_CODE_COUNT = 8;
+const QUICK_SWITCH_MAX_PIN_ATTEMPTS = 5;
+const QUICK_SWITCH_PIN_LOCK_MS = 5 * 60 * 1000;
+const QUICK_SWITCH_MAX_ACTOR_ATTEMPTS = 10;
+const QUICK_SWITCH_ACTOR_LOCK_MS = 5 * 60 * 1000;
 
 /**
  * Una sesión rotada conserva el id de la sesión que la reemplazó.
@@ -186,6 +190,11 @@ export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   /** Intentos fallidos por negocio+identificador (en memoria, por proceso). */
   private readonly loginAttempts = new Map<
+    string,
+    { count: number; blockedUntil: number }
+  >();
+  /** Intentos fallidos de PIN en el cambio rápido (en memoria, por proceso). */
+  private readonly quickSwitchAttempts = new Map<
     string,
     { count: number; blockedUntil: number }
   >();
@@ -418,6 +427,283 @@ export class AuthService {
         roles: membership.roles,
       },
     };
+  }
+
+  /** Opciones del cambio rápido de usuario dentro del negocio activo. */
+  async quickSwitchOptions(currentUser: JwtUser) {
+    this.assertCanQuickSwitch(currentUser);
+    const organizationId = currentUser.organizationId as string;
+
+    const [organization, memberships] = await Promise.all([
+      this.prisma.organization.findUnique({
+        where: { id: organizationId },
+        select: { name: true },
+      }),
+      this.prisma.membership.findMany({
+        where: {
+          organizationId,
+          isActive: true,
+          user: { isActive: true, isPlatformAdmin: false },
+        },
+        select: {
+          userId: true,
+          username: true,
+          roles: true,
+          pinHash: true,
+          user: { select: { id: true, name: true, username: true } },
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+    ]);
+
+    return {
+      organizationName: organization?.name ?? 'Negocio',
+      members: memberships.map((membership) => ({
+        id: membership.userId,
+        name: membership.user.name,
+        username: membership.username,
+        roles: membership.roles,
+        hasPin: Boolean(membership.pinHash),
+      })),
+    };
+  }
+
+  /**
+   * Cambio rápido de usuario en el dispositivo actual.
+   *
+   * No requiere una caja vinculada: solo una sesión autenticada del negocio,
+   * el PIN del usuario destino y los límites de intentos. Revoca la sesión
+   * anterior y emite una nueva para el usuario elegido.
+   */
+  async quickSwitchSession(
+    currentUser: JwtUser,
+    userId: string,
+    pin: string,
+    meta: SessionMeta = {},
+  ) {
+    this.assertCanQuickSwitch(currentUser);
+    const organizationId = currentUser.organizationId as string;
+
+    if (userId === currentUser.sub) {
+      throw new BadRequestException('Ya tienes esa sesión activa');
+    }
+
+    const attemptKey = this.quickSwitchAttemptKey(currentUser, meta);
+    this.assertQuickSwitchAllowed(attemptKey);
+
+    const membership = await this.prisma.membership.findFirst({
+      where: {
+        organizationId,
+        userId,
+        isActive: true,
+        user: { isActive: true, isPlatformAdmin: false },
+      },
+    });
+
+    if (!membership) {
+      this.registerQuickSwitchFailure(attemptKey);
+      await this.auditQuickSwitch(currentUser, userId, 'auth.switch_failed', {
+        reason: 'invalid_user',
+      });
+      throw new UnauthorizedException('Credenciales inválidas');
+    }
+
+    try {
+      await this.verifyQuickSwitchPin(membership, pin, attemptKey);
+    } catch (error) {
+      await this.auditQuickSwitch(currentUser, userId, 'auth.switch_failed', {
+        reason: error instanceof Error ? error.message : 'pin_rejected',
+      });
+      throw error;
+    }
+
+    const session = await this.issuePosSession(userId, organizationId, meta);
+
+    // La sesión anterior de este navegador deja de ser válida de inmediato.
+    await this.prisma.authSession.updateMany({
+      where: { id: currentUser.sid, revokedAt: null },
+      data: { revokedAt: new Date(), revokedReason: 'SWITCH' },
+    });
+
+    await this.auditQuickSwitch(currentUser, userId, 'auth.switched');
+
+    return session;
+  }
+
+  private assertCanQuickSwitch(currentUser: JwtUser) {
+    if (!currentUser.organizationId) {
+      throw new ForbiddenException('La sesión no tiene un negocio activo');
+    }
+
+    if (currentUser.impersonatedById) {
+      throw new ForbiddenException(
+        'El cambio rápido no está disponible en una sesión de soporte',
+      );
+    }
+
+    if (currentUser.isPlatformAdmin) {
+      throw new ForbiddenException(
+        'El cambio rápido no está disponible en una sesión de plataforma',
+      );
+    }
+  }
+
+  private quickSwitchAttemptKey(currentUser: JwtUser, meta: SessionMeta) {
+    return `${currentUser.organizationId ?? ''}:${currentUser.sub}:${
+      meta.ip?.trim() || 'unknown'
+    }`;
+  }
+
+  private assertQuickSwitchAllowed(key: string) {
+    const state = this.quickSwitchAttempts.get(key);
+
+    if (!state) return;
+
+    if (state.blockedUntil > Date.now()) {
+      throw new ForbiddenException(
+        'Demasiados intentos de PIN. Espera unos minutos.',
+      );
+    }
+
+    this.quickSwitchAttempts.delete(key);
+  }
+
+  private registerQuickSwitchFailure(key: string) {
+    const current = this.quickSwitchAttempts.get(key);
+    const count = (current?.count ?? 0) + 1;
+
+    if (count >= QUICK_SWITCH_MAX_ACTOR_ATTEMPTS) {
+      this.quickSwitchAttempts.set(key, {
+        count: 0,
+        blockedUntil: Date.now() + QUICK_SWITCH_ACTOR_LOCK_MS,
+      });
+      return;
+    }
+
+    this.quickSwitchAttempts.set(key, { count, blockedUntil: 0 });
+  }
+
+  private clearQuickSwitchFailures(key: string) {
+    this.quickSwitchAttempts.delete(key);
+  }
+
+  private async verifyQuickSwitchPin(
+    membership: {
+      id: string;
+      pinHash: string | null;
+      pinAttempts: number;
+      pinLockedUntil: Date | null;
+    },
+    pin: string,
+    attemptKey: string,
+  ) {
+    if (!membership.pinHash) {
+      throw new BadRequestException(
+        'Esta cuenta no tiene PIN configurado. Configúralo desde Ajustes.',
+      );
+    }
+
+    if (membership.pinLockedUntil && membership.pinLockedUntil > new Date()) {
+      throw new ForbiddenException(
+        'PIN bloqueado por intentos fallidos. Intenta en unos minutos.',
+      );
+    }
+
+    const valid = await verify(membership.pinHash, pin);
+
+    if (!valid) {
+      this.registerQuickSwitchFailure(attemptKey);
+      const attempts = membership.pinAttempts + 1;
+      const locked = attempts >= QUICK_SWITCH_MAX_PIN_ATTEMPTS;
+
+      await this.prisma.membership.update({
+        where: { id: membership.id },
+        data: {
+          pinAttempts: locked ? 0 : attempts,
+          ...(locked
+            ? {
+                pinLockedUntil: new Date(
+                  Date.now() + QUICK_SWITCH_PIN_LOCK_MS,
+                ),
+              }
+            : {}),
+        },
+      });
+
+      throw new UnauthorizedException(
+        locked
+          ? 'PIN bloqueado por intentos fallidos. Intenta en unos minutos.'
+          : 'PIN incorrecto',
+      );
+    }
+
+    this.clearQuickSwitchFailures(attemptKey);
+
+    await this.prisma.membership.update({
+      where: { id: membership.id },
+      data: { pinAttempts: 0, pinLockedUntil: null },
+    });
+  }
+
+  private async auditQuickSwitch(
+    currentUser: JwtUser,
+    targetUserId: string,
+    action: 'auth.switched' | 'auth.switch_failed',
+    extra: Record<string, unknown> = {},
+  ) {
+    if (!currentUser.organizationId) return;
+
+    await this.prisma.auditLog
+      .create({
+        data: {
+          organizationId: currentUser.organizationId,
+          userId: currentUser.sub,
+          action,
+          entity: 'User',
+          entityId: targetUserId,
+          oldValues: {
+            userId: currentUser.sub,
+            sessionId: currentUser.sid,
+          },
+          newValues: {
+            userId: targetUserId,
+            ...extra,
+          },
+        },
+      })
+      .catch(() => undefined);
+  }
+
+  /** Define o cambia el PIN de una membresía del negocio (propio o ADMIN). */
+  async setQuickSwitchPin(
+    organizationId: string | null,
+    userId: string,
+    pin: string,
+  ) {
+    if (!organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    const membership = await this.prisma.membership.findFirst({
+      where: { userId, organizationId, isActive: true },
+      select: { id: true },
+    });
+
+    if (!membership) {
+      throw new NotFoundException('El usuario no pertenece al negocio');
+    }
+
+    await this.prisma.membership.update({
+      where: { id: membership.id },
+      data: {
+        pinHash: await hash(pin),
+        pinUpdatedAt: new Date(),
+        pinAttempts: 0,
+        pinLockedUntil: null,
+      },
+    });
+
+    return { ok: true };
   }
 
   async verifyTwoFactor(

@@ -40,7 +40,7 @@ export class CashController {
     @CurrentUser() user: JwtUser,
     @CurrentBranch() branchId: string | null,
   ) {
-    return this.cash.current(user.organizationId, branchId);
+    return this.cash.current(user.organizationId, branchId, user.sub);
   }
 
   @ApiOperation({ summary: 'Historial de turnos de caja' })
@@ -109,7 +109,13 @@ export class CashController {
     @Param('id') id: string,
     @Body() dto: CloseCashSessionDto,
   ) {
-    return this.cash.close(user.organizationId, id, user.sub, dto);
+    return this.cash.close(
+      user.organizationId,
+      id,
+      user.sub,
+      dto,
+      user.roles,
+    );
   }
 
   @ApiOperation({ summary: 'Cortes parciales de un turno' })
@@ -159,7 +165,13 @@ export class CashController {
     @Param('id') id: string,
     @Body() dto: CreateCashCutDto,
   ) {
-    return this.cash.createCut(user.organizationId, id, user.sub, dto);
+    return this.cash.createCut(
+      user.organizationId,
+      id,
+      user.sub,
+      dto,
+      user.roles,
+    );
   }
 
   @ApiOperation({ summary: 'Registrar retiro, ingreso o gasto de efectivo' })
@@ -170,6 +182,12 @@ export class CashController {
     @Param('id') id: string,
     @Body() dto: CashMovementDto,
   ) {
-    return this.cash.addMovement(user.organizationId, id, user.sub, dto);
+    return this.cash.addMovement(
+      user.organizationId,
+      id,
+      user.sub,
+      dto,
+      user.roles,
+    );
   }
 }

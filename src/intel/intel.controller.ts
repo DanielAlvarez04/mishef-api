@@ -20,6 +20,7 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
+import { RequireFeature } from '../features/require-feature.decorator';
 import { IntelDigestService } from './digest/intel-digest.service';
 import {
   IntelChatDto,
@@ -90,6 +91,7 @@ export class IntelController {
 
   @ApiOperation({ summary: 'Bandeja de notificaciones de Intel' })
   @RequirePermissions('intel:use')
+  @RequireFeature('intel.notifications')
   @Get('notifications')
   listNotifications(
     @CurrentUser() user: JwtUser,
@@ -108,6 +110,7 @@ export class IntelController {
 
   @ApiOperation({ summary: 'Notificaciones no leídas' })
   @RequirePermissions('intel:use')
+  @RequireFeature('intel.notifications')
   @Get('notifications/unread-count')
   unreadNotifications(@CurrentUser() user: JwtUser) {
     return this.intel.unreadNotifications(user);
@@ -115,6 +118,7 @@ export class IntelController {
 
   @ApiOperation({ summary: 'Marcar una notificación como leída' })
   @RequirePermissions('intel:use')
+  @RequireFeature('intel.notifications')
   @Patch('notifications/:id/read')
   markNotificationRead(
     @CurrentUser() user: JwtUser,
@@ -125,6 +129,7 @@ export class IntelController {
 
   @ApiOperation({ summary: 'Marcar todas las notificaciones como leídas' })
   @RequirePermissions('intel:use')
+  @RequireFeature('intel.notifications')
   @Post('notifications/read-all')
   markAllNotificationsRead(@CurrentUser() user: JwtUser) {
     return this.intel.markAllNotificationsRead(user);
@@ -132,6 +137,7 @@ export class IntelController {
 
   @ApiOperation({ summary: 'Generar el digest diario ahora (ADMIN)' })
   @RequirePermissions('organization:manage')
+  @RequireFeature('intel.notifications')
   @Post('digest')
   runDigest(@CurrentUser() user: JwtUser) {
     if (!user.organizationId) {

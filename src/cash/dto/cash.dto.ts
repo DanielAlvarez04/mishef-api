@@ -83,6 +83,12 @@ export class ListCashSessionsQueryDto {
   @IsEnum(CashSessionStatus)
   status?: CashSessionStatus;
 
+  /** Filtrar turnos por cajero que los abrió. */
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  cashierId?: string;
+
   @IsOptional()
   @IsInt()
   @Min(1)

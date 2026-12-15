@@ -266,6 +266,14 @@ enum CashMovementType {
   ADJUSTMENT
 }
 
+/// Modo de operación de la caja por sucursal.
+enum CashMode {
+  /// Una sola caja abierta por sucursal; todos los cajeros cobran contra ella.
+  SHARED
+  /// Cada cajero abre y cierra su propio turno en la sucursal.
+  PER_CASHIER
+}
+
 enum InventoryMovementType {
   ADJUSTMENT
   CONSUMPTION
@@ -645,6 +653,8 @@ model Branch {
   tablePickerView       TablePickerView       @default(SALON)
   /// Porcentaje de propina sugerido en el POS (0 = sin sugerencia).
   defaultTipPercent     Int                   @default(0)
+  /// Caja compartida por sucursal o una caja independiente por cajero.
+  cashMode              CashMode              @default(SHARED)
   /// Plantilla del ticket de la sucursal. `null` = plantilla por defecto.
   receiptTemplate       Json?
   /// Coordenadas del local para la geocerca del checador.
@@ -2524,9 +2534,8 @@ model PaymentBatch {
 // Caja (turnos, movimientos y consecutivo de tickets)
 // ============================================================================
 
-/// Turno de caja de una sucursal. Solo puede haber uno `OPEN` por sucursal
-/// (y uno por organización cuando no hay sucursal); la regla se refuerza con
-/// un índice parcial en la migración.
+/// Turno de caja de una sucursal. En modo `SHARED` solo hay uno `OPEN` por
+/// sucursal; en `PER_CASHIER` hay uno `OPEN` por cajero y sucursal.
 model CashSession {
   id                  String            @id @default(cuid())
   organizationId      String
@@ -2555,6 +2564,7 @@ model CashSession {
   cuts         CashCut[]
 
   @@index([organizationId, branchId, status])
+  @@index([organizationId, branchId, openedById, status])
   @@index([openedAt])
 }
 

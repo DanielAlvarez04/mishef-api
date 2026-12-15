@@ -16,6 +16,7 @@ import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { CurrentBranch } from '../../common/decorators/current-branch.decorator';
 import { RequirePermissions } from '../../common/decorators/require-permissions.decorator';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { RequireFeature } from '../../features/require-feature.decorator';
 import { AnomaliesService } from './anomalies.service';
 import {
   AnomaliesQueryDto,
@@ -24,6 +25,7 @@ import {
 
 @ApiTags('intel-anomalies')
 @Controller('intel/anomalies')
+@RequireFeature('intel.anomalies')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class AnomaliesController {
   constructor(private readonly anomalies: AnomaliesService) {}

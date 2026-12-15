@@ -166,6 +166,14 @@ function getResolvableReservedSlugs(): Set<string> {
   return resolvableReservedSlugs;
 }
 
+/** `true` si el slug corresponde a un negocio de demostración configurado. */
+export function isDemoTenantSlug(slug: string | null | undefined): boolean {
+  if (!slug) return false;
+
+  const normalized = normalizeSlug(slug);
+  return normalized.length > 0 && getResolvableReservedSlugs().has(normalized);
+}
+
 /**
  * Normaliza una dirección escrita por el usuario: mayúsculas, acentos,
  * espacios y guiones repetidos.

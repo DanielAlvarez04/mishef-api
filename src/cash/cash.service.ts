@@ -1,15 +1,18 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import {
+  CashMode,
   CashMovementType,
   CashSessionStatus,
   PaymentMethod,
   PaymentStatus,
   Prisma,
+  Role,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { PointReceiptPrintService } from '../mercadopago/point-receipt-print.service';
@@ -28,7 +31,7 @@ import {
 } from './dto/cash.dto';
 
 const sessionInclude = {
-  branch: { select: { id: true, name: true } },
+  branch: { select: { id: true, name: true, cashMode: true } },
   openedBy: { select: { id: true, name: true, username: true } },
   closedBy: { select: { id: true, name: true, username: true } },
 } satisfies Prisma.CashSessionInclude;
@@ -54,6 +57,7 @@ const paymentInclude = {
       id: true,
       tableNumber: true,
       channel: true,
+      isTakeaway: true,
       status: true,
       total: true,
     },
@@ -69,23 +73,68 @@ export class CashService {
     private readonly receiptPrint: PointReceiptPrintService,
   ) {}
 
-  /** Turno abierto de la sucursal activa (o de la organización si no hay). */
-  async current(organizationId: string | null, branchId: string | null) {
-    if (!organizationId) return { session: null, summary: null };
+  /** Turno abierto de la sucursal activa (o el del cajero en modo por cajero). */
+  async current(
+    organizationId: string | null,
+    branchId: string | null,
+    userId?: string | null,
+  ) {
+    if (!organizationId) {
+      return { session: null, summary: null, mode: CashMode.SHARED };
+    }
 
+    const mode = await this.resolveCashMode(organizationId, branchId);
     const session = await this.prisma.cashSession.findFirst({
       where: {
         organizationId,
         branchId,
         status: CashSessionStatus.OPEN,
+        ...(mode === CashMode.PER_CASHIER
+          ? { openedById: userId ?? '__none__' }
+          : {}),
       },
       include: sessionInclude,
       orderBy: { openedAt: 'desc' },
     });
 
-    if (!session) return { session: null, summary: null };
+    if (!session) return { session: null, summary: null, mode };
 
-    return this.detailData(session);
+    return { ...(await this.detailData(session)), mode };
+  }
+
+  /** Modo de caja configurado en la sucursal (compartido si no hay sucursal). */
+  private async resolveCashMode(
+    organizationId: string,
+    branchId: string | null,
+  ): Promise<CashMode> {
+    if (!branchId) return CashMode.SHARED;
+
+    const branch = await this.prisma.branch.findFirst({
+      where: { id: branchId, organizationId },
+      select: { cashMode: true },
+    });
+
+    return branch?.cashMode ?? CashMode.SHARED;
+  }
+
+  /** En caja por cajero solo el dueño del turno o un ADMIN pueden operarlo. */
+  private assertCanOperate(
+    session: {
+      openedById: string | null;
+      branch?: { cashMode?: CashMode | null } | null;
+    },
+    userId: string,
+    roles: readonly Role[] = [],
+  ) {
+    if ((session.branch?.cashMode ?? CashMode.SHARED) !== CashMode.PER_CASHIER) {
+      return;
+    }
+
+    if (session.openedById === userId || roles.includes(Role.ADMIN)) return;
+
+    throw new ForbiddenException(
+      'Solo el cajero que abrió esta caja o un administrador puede operar este turno',
+    );
   }
 
   async open(
@@ -101,23 +150,44 @@ export class CashService {
     const openingFloat = new Prisma.Decimal(dto.openingFloat ?? 0).toDecimalPlaces(
       2,
     );
-
-    const existing = await this.prisma.cashSession.findFirst({
-      where: {
-        organizationId,
-        branchId,
-        status: CashSessionStatus.OPEN,
-      },
-      select: { id: true, openedAt: true },
-    });
-
-    if (existing) {
-      throw new ConflictException(
-        'Ya hay una caja abierta en esta sucursal. Ciérrala antes de abrir otra.',
-      );
-    }
-
     const session = await this.prisma.$transaction(async (tx) => {
+      // Serializa las aperturas de la sucursal (o de la organización sin
+      // sucursal) para que dos cajeros no abran una caja compartida a la vez.
+      let mode: CashMode = CashMode.SHARED;
+
+      if (branchId) {
+        const locked = await tx.$queryRaw<Array<{ cashMode: CashMode }>>`
+          SELECT "cashMode"::text AS "cashMode"
+          FROM "Branch"
+          WHERE "id" = ${branchId} AND "organizationId" = ${organizationId}
+          FOR UPDATE
+        `;
+
+        mode = locked[0]?.cashMode ?? CashMode.SHARED;
+      } else {
+        await tx.$queryRaw`
+          SELECT "id" FROM "Organization" WHERE "id" = ${organizationId} FOR UPDATE
+        `;
+      }
+
+      const existing = await tx.cashSession.findFirst({
+        where: {
+          organizationId,
+          branchId,
+          status: CashSessionStatus.OPEN,
+          ...(mode === CashMode.PER_CASHIER ? { openedById: userId } : {}),
+        },
+        select: { id: true, openedAt: true },
+      });
+
+      if (existing) {
+        throw new ConflictException(
+          mode === CashMode.PER_CASHIER
+            ? 'Ya tienes una caja abierta en esta sucursal. Ciérrala antes de abrir otra.'
+            : 'Ya hay una caja abierta en esta sucursal. Ciérrala antes de abrir otra.',
+        );
+      }
+
       const created = await tx.cashSession.create({
         data: {
           organizationId,
@@ -153,8 +223,10 @@ export class CashService {
     sessionId: string,
     userId: string,
     dto: CloseCashSessionDto,
+    roles: readonly Role[] = [],
   ) {
     const session = await this.findSession(organizationId, sessionId);
+    this.assertCanOperate(session, userId, roles);
     const idempotencyKey = dto.idempotencyKey?.trim() || null;
 
     if (session.status !== CashSessionStatus.OPEN) {
@@ -256,8 +328,10 @@ export class CashService {
     sessionId: string,
     userId: string,
     dto: CreateCashCutDto,
+    roles: readonly Role[] = [],
   ) {
     const session = await this.findSession(organizationId, sessionId);
+    this.assertCanOperate(session, userId, roles);
 
     if (session.status !== CashSessionStatus.OPEN) {
       throw new BadRequestException('La caja ya está cerrada');
@@ -517,8 +591,10 @@ export class CashService {
     sessionId: string,
     userId: string,
     dto: CashMovementDto,
+    roles: readonly Role[] = [],
   ) {
     const session = await this.findSession(organizationId, sessionId);
+    this.assertCanOperate(session, userId, roles);
 
     if (session.status !== CashSessionStatus.OPEN) {
       throw new BadRequestException(
@@ -578,6 +654,7 @@ export class CashService {
     const where: Prisma.CashSessionWhereInput = {
       organizationId,
       ...(branchId ? { branchId } : {}),
+      ...(filters.cashierId ? { openedById: filters.cashierId } : {}),
       ...(filters.status ? { status: filters.status } : {}),
       ...(from || to
         ? {
@@ -1128,7 +1205,7 @@ export class CashService {
           _count: { _all: true },
         }),
         this.prisma.payment.groupBy({
-          by: ['userId', 'status'],
+          by: ['userId', 'status', 'method'],
           where: { sessionId: session.id },
           _sum: { amount: true, tipAmount: true },
           _count: { _all: true },
@@ -1190,18 +1267,35 @@ export class CashService {
 
     const userGroups = new Map<
       string,
-      { total: number; tips: number; count: number; refunds: number }
+      {
+        total: number;
+        tips: number;
+        count: number;
+        refunds: number;
+        cashTotal: number;
+      }
     >();
 
     for (const row of byUser) {
       const key = row.userId ?? '__none__';
-      const current =
-        userGroups.get(key) ?? { total: 0, tips: 0, count: 0, refunds: 0 };
+      const current = userGroups.get(key) ?? {
+        total: 0,
+        tips: 0,
+        count: 0,
+        refunds: 0,
+        cashTotal: 0,
+      };
 
       if (row.status === PaymentStatus.CONFIRMED) {
-        current.total += Number(row._sum.amount ?? 0);
-        current.tips += Number(row._sum.tipAmount ?? 0);
+        const amount = Number(row._sum.amount ?? 0);
+        const tips = Number(row._sum.tipAmount ?? 0);
+        current.total += amount;
+        current.tips += tips;
         current.count += row._count._all;
+
+        if (row.method === PaymentMethod.CASH) {
+          current.cashTotal += amount + tips;
+        }
       }
 
       if (row.status === PaymentStatus.REFUNDED) {
@@ -1221,6 +1315,7 @@ export class CashService {
 
     return {
       session: this.toSessionView(session),
+      mode: session.branch?.cashMode ?? CashMode.SHARED,
       summary: {
         sales,
         tips,
@@ -1258,6 +1353,7 @@ export class CashService {
             username: user?.username ?? null,
             total: round(value.total),
             tips: round(value.tips),
+            cashTotal: round(value.cashTotal),
             count: value.count,
             refunds: value.refunds,
           };
@@ -1283,6 +1379,7 @@ export class CashService {
       status: session.status,
       branchId: session.branchId,
       branchName: session.branch?.name ?? null,
+      cashMode: session.branch?.cashMode ?? CashMode.SHARED,
       openedAt: session.openedAt,
       openedBy: session.openedBy,
       closedAt: session.closedAt,

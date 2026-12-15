@@ -28,7 +28,6 @@ import {
   CreatePosPairingDto,
   PosDisplayTipDto,
   PosPinLoginDto,
-  SetPosPinDto,
   UpdatePosDisplayStateDto,
 } from './dto/pos.dto';
 import { CreatePosDraftDto } from './dto/pos-draft.dto';
@@ -132,25 +131,6 @@ export class PosController {
     }
 
     return { ok: true, user: result.user };
-  }
-
-  @ApiOperation({ summary: 'Definir mi PIN de caja' })
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Put('pin')
-  setOwnPin(@CurrentUser() user: JwtUser, @Body() dto: SetPosPinDto) {
-    return this.pos.setPin(user.organizationId, user.sub, dto.pin);
-  }
-
-  @ApiOperation({ summary: 'Definir el PIN de un miembro (ADMIN)' })
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @RequirePermissions('organization:manage')
-  @Put('pin/:userId')
-  setUserPin(
-    @CurrentUser() user: JwtUser,
-    @Param('userId') userId: string,
-    @Body() dto: SetPosPinDto,
-  ) {
-    return this.pos.setPin(user.organizationId, userId, dto.pin);
   }
 
   @ApiOperation({ summary: 'Cajas vinculadas' })

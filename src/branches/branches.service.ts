@@ -5,7 +5,12 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
-import { BranchCreditStatus, Prisma, TablePickerView } from '@prisma/client';
+import {
+  BranchCreditStatus,
+  CashMode,
+  Prisma,
+  TablePickerView,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { BillingService } from '../billing/billing.service';
 import { isEmptyPatch } from '../common/patch';
@@ -55,6 +60,7 @@ export class BranchesService {
       isActive: branch.isActive,
       defaultTipPercent: branch.defaultTipPercent,
       tablePickerView: branch.tablePickerView,
+      cashMode: branch.cashMode,
       userCount: branch._count.memberships,
       createdAt: branch.createdAt,
     }));
@@ -81,6 +87,7 @@ export class BranchesService {
           address: dto.address?.trim() || null,
           phone: dto.phone?.trim() || null,
           defaultTipPercent: dto.defaultTipPercent ?? 0,
+          cashMode: dto.cashMode ?? CashMode.SHARED,
         },
       });
 
@@ -123,6 +130,7 @@ export class BranchesService {
       isActive?: boolean;
       defaultTipPercent?: number;
       tablePickerView?: TablePickerView;
+      cashMode?: CashMode;
     } = {};
 
     if (dto.name !== undefined) {
@@ -171,6 +179,13 @@ export class BranchesService {
       dto.tablePickerView !== branch.tablePickerView
     ) {
       data.tablePickerView = dto.tablePickerView;
+    }
+
+    if (
+      dto.cashMode !== undefined &&
+      dto.cashMode !== branch.cashMode
+    ) {
+      data.cashMode = dto.cashMode;
     }
 
     if (isEmptyPatch(data)) {
@@ -369,6 +384,7 @@ export class BranchesService {
     isActive: boolean;
     defaultTipPercent: number;
     tablePickerView: TablePickerView;
+    cashMode: CashMode;
     createdAt: Date;
   }) {
     return {
@@ -379,6 +395,7 @@ export class BranchesService {
       isActive: branch.isActive,
       defaultTipPercent: branch.defaultTipPercent,
       tablePickerView: branch.tablePickerView,
+      cashMode: branch.cashMode,
       createdAt: branch.createdAt,
     };
   }

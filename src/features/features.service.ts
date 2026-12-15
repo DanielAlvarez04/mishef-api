@@ -6,14 +6,17 @@ import {
 import { Prisma } from '@prisma/client';
 
 import {
+  ALL_FEATURES,
   DEFAULT_FEATURES,
   FEATURE_KEYS,
   MODULE_FEATURE_KEY_SET,
+  SUPERADMIN_ONLY_FEATURE_KEYS,
   featuresForGoals,
   isFeatureEnabled,
   normalizeFeatureOverrides,
   onboardingModuleOverrides,
 } from '../common/features';
+import { isDemoTenantSlug } from '../common/slug';
 import { PrismaService } from '../prisma/prisma.service';
 
 /** Vigencia corta: el interceptor consulta en cada petición autenticada. */
@@ -53,10 +56,17 @@ export class FeaturesService {
 
     const organization = await this.prisma.organization.findUnique({
       where: { id: organizationId },
-      select: { featureOverrides: true, goals: true },
+      select: { slug: true, featureOverrides: true, goals: true },
     });
 
     if (!organization) return { ...DEFAULT_FEATURES };
+
+    // El negocio de demostración siempre tiene todas las funciones activas.
+    if (isDemoTenantSlug(organization.slug)) {
+      const features = { ...ALL_FEATURES };
+      this.cache.set(organizationId, { at: Date.now(), features });
+      return features;
+    }
 
     const overrides = normalizeFeatureOverrides(organization.featureOverrides);
     const features = {
@@ -117,6 +127,12 @@ export class FeaturesService {
     enabled: boolean,
     actorUserId: string,
   ): Promise<Record<string, boolean>> {
+    if (SUPERADMIN_ONLY_FEATURE_KEYS.has(key)) {
+      throw new BadRequestException(
+        'Esta función solo puede activarla el superadmin',
+      );
+    }
+
     if (!MODULE_FEATURE_KEY_SET.has(key)) {
       throw new BadRequestException(`Módulo desconocido: ${key}`);
     }
@@ -196,6 +212,7 @@ export class FeaturesService {
       id: organization.id,
       name: organization.name,
       slug: organization.slug,
+      isDemo: isDemoTenantSlug(organization.slug),
       overrides: normalizeFeatureOverrides(organization.featureOverrides),
       goalFeatures: featuresForGoals(organization.goals),
     }));

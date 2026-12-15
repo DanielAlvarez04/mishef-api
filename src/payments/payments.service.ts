@@ -222,6 +222,7 @@ export class PaymentsService {
     const session = await this.requireOpenSession(
       organizationId,
       order.branchId,
+      userId,
     );
 
     if (dto.tipRecipientId) {
@@ -380,6 +381,7 @@ export class PaymentsService {
     const session = await this.requireOpenSession(
       organizationId,
       order.branchId,
+      userId,
     );
     const reference = dto.reference.trim();
     const idempotencyKey = dto.idempotencyKey.trim();
@@ -515,10 +517,11 @@ export class PaymentsService {
     return created;
   }
 
-  /** Exige una caja abierta para la sucursal de la cuenta. */
+  /** Exige una caja abierta para la sucursal (o la del cajero en modo por cajero). */
   async requireOpenSession(
     organizationId: string | null,
     branchId: string | null,
+    userId?: string | null,
   ) {
     if (!organizationId) {
       throw new BadRequestException(
@@ -526,18 +529,29 @@ export class PaymentsService {
       );
     }
 
+    const branch = branchId
+      ? await this.prisma.branch.findFirst({
+          where: { id: branchId, organizationId },
+          select: { cashMode: true },
+        })
+      : null;
+    const perCashier = branch?.cashMode === 'PER_CASHIER';
+
     const session = await this.prisma.cashSession.findFirst({
       where: {
         organizationId,
         branchId,
         status: 'OPEN',
+        ...(perCashier ? { openedById: userId ?? '__none__' } : {}),
       },
       select: { id: true },
     });
 
     if (!session) {
       throw new BadRequestException(
-        'Abre la caja de la sucursal antes de registrar cobros',
+        perCashier
+          ? 'Abre tu caja antes de registrar cobros'
+          : 'Abre la caja de la sucursal antes de registrar cobros',
       );
     }
 
@@ -1145,11 +1159,23 @@ export class PaymentsService {
         payment.method === PaymentMethod.CASH &&
         payment.organizationId
       ) {
+        const branch = payment.branchId
+          ? await tx.branch.findFirst({
+              where: {
+                id: payment.branchId,
+                organizationId: payment.organizationId,
+              },
+              select: { cashMode: true },
+            })
+          : null;
+        const perCashier = branch?.cashMode === 'PER_CASHIER';
+
         const openSession = await tx.cashSession.findFirst({
           where: {
             organizationId: payment.organizationId,
             branchId: payment.branchId,
             status: 'OPEN',
+            ...(perCashier ? { openedById: actor.id } : {}),
           },
           select: { id: true },
         });

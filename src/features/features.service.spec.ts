@@ -14,15 +14,13 @@ describe('featuresForGoals', () => {
     expect(features).toMatchObject({ suppliers: true, purchases: true });
   });
 
-  it('activa Intel y sus funciones al elegir análisis del negocio', () => {
+  it('activa reportes sin activar Intel al elegir análisis del negocio', () => {
     const features = featuresForGoals(['reportes y análisis del negocio']);
 
-    expect(features).toMatchObject({
-      reports: true,
-      intel: true,
-      'intel.notifications': true,
-      'intel.anomalies': true,
-    });
+    expect(features).toEqual({ reports: true });
+    expect(features).not.toHaveProperty('intel');
+    expect(features).not.toHaveProperty('intel.notifications');
+    expect(features).not.toHaveProperty('intel.anomalies');
   });
 
   it('ignora objetivos desconocidos', () => {
@@ -40,11 +38,12 @@ describe('FeaturesService — objetivos y overrides', () => {
     });
   });
 
-  it('los objetivos activan módulos y los overrides del superadmin tienen prioridad', async () => {
+  it('los objetivos activan módulos sin activar Intel', async () => {
     const prisma = {
       organization: {
         findUnique: jest.fn().mockResolvedValue({
-          featureOverrides: { intel: false },
+          slug: 'negocio',
+          featureOverrides: {},
           goals: ['compras y proveedores', 'reportes y análisis del negocio'],
         }),
       },
@@ -55,9 +54,64 @@ describe('FeaturesService — objetivos y overrides', () => {
 
     expect(features.purchases).toBe(true);
     expect(features.suppliers).toBe(true);
-    expect(features.intel).toBe(false);
-    expect(features['intel.anomalies']).toBe(true);
+    expect(features.reports).toBe(true);
     expect(features.finance).toBe(true);
+    expect(features.intel).toBe(false);
+    expect(features['intel.notifications']).toBe(false);
+    expect(features['intel.anomalies']).toBe(false);
+    expect(features['catalog.ai']).toBe(false);
+  });
+
+  it('un override explícito del superadmin puede activar Intel', async () => {
+    const prisma = {
+      organization: {
+        findUnique: jest.fn().mockResolvedValue({
+          slug: 'negocio',
+          featureOverrides: { intel: true, 'intel.anomalies': true },
+          goals: ['reportes y análisis del negocio'],
+        }),
+      },
+    };
+    const service = new FeaturesService(prisma as never);
+
+    const features = await service.getEffective('org-1');
+
+    expect(features.intel).toBe(true);
+    expect(features['intel.anomalies']).toBe(true);
+    expect(features['intel.notifications']).toBe(false);
+  });
+
+  it('el negocio demo tiene todas las funciones activas', async () => {
+    const prisma = {
+      organization: {
+        findUnique: jest.fn().mockResolvedValue({
+          slug: 'demo',
+          featureOverrides: { intel: false },
+          goals: [],
+        }),
+      },
+    };
+    const service = new FeaturesService(prisma as never);
+
+    const features = await service.getEffective('org-demo');
+
+    expect(features.intel).toBe(true);
+    expect(features['intel.notifications']).toBe(true);
+    expect(features['intel.anomalies']).toBe(true);
+    expect(features['catalog.ai']).toBe(true);
+    expect(Object.values(features).every(Boolean)).toBe(true);
+  });
+
+  it('el onboarding nunca activa Intel', () => {
+    const overrides = onboardingModuleOverrides(
+      ['reportes y análisis del negocio'],
+      {},
+    );
+
+    expect(overrides).not.toHaveProperty('intel');
+    expect(overrides).not.toHaveProperty('intel.notifications');
+    expect(overrides).not.toHaveProperty('intel.anomalies');
+    expect(overrides).not.toHaveProperty('catalog.ai');
   });
 
   it('el onboarding desactiva módulos no elegidos y respeta los ajenos a objetivos', () => {
@@ -172,10 +226,26 @@ describe('FeaturesService — objetivos y overrides', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 
+  it('setModuleEnabled rechaza funciones exclusivas del superadmin', async () => {
+    const service = new FeaturesService({} as never);
+
+    for (const key of [
+      'intel',
+      'intel.notifications',
+      'intel.anomalies',
+      'catalog.ai',
+    ]) {
+      await expect(
+        service.setModuleEnabled('org-1', key, true, 'user-1'),
+      ).rejects.toBeInstanceOf(BadRequestException);
+    }
+  });
+
   it('invalidate descarta la caché de la organización', async () => {
     const prisma = {
       organization: {
         findUnique: jest.fn().mockResolvedValue({
+          slug: 'negocio',
           featureOverrides: {},
           goals: [],
         }),

@@ -10,6 +10,7 @@ import {
 import { Prisma } from '@prisma/client';
 import type { Request, Response } from 'express';
 import { JwtUser } from '../auth/auth.service';
+import { isDemoTenantSlug } from '../common/slug';
 import { writeSseHeaders } from '../common/sse';
 import { PrismaService } from '../prisma/prisma.service';
 import { IntelChatDto, IntelFeedbackDto } from './dto/intel.dto';
@@ -95,7 +96,7 @@ export class IntelService {
     const usage = await this.usageSummary(organization.id);
 
     return {
-      enabled: organization.intelEnabled,
+      enabled: this.isIntelEnabled(organization),
       configured: settings.configured,
       models: settings.targets.map((target) => ({
         provider: target.provider,
@@ -316,7 +317,7 @@ export class IntelService {
   ): Promise<void> {
     const organization = await this.requireOrganization(user);
 
-    if (!organization.intelEnabled) {
+    if (!this.isIntelEnabled(organization)) {
       throw new ForbiddenException(
         'Intel no está activado para este negocio',
       );
@@ -686,6 +687,7 @@ export class IntelService {
       select: {
         id: true,
         name: true,
+        slug: true,
         intelEnabled: true,
         currency: true,
         taxRate: true,
@@ -698,6 +700,13 @@ export class IntelService {
     }
 
     return organization;
+  }
+
+  private isIntelEnabled(organization: {
+    intelEnabled: boolean;
+    slug?: string | null;
+  }) {
+    return organization.intelEnabled || isDemoTenantSlug(organization.slug);
   }
 
   private startOfMonth(): Date {

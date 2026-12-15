@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PaymentMethod, Prisma } from '@prisma/client';
-import { hash, verify } from 'argon2';
+import { verify } from 'argon2';
 import { createHash, randomBytes } from 'node:crypto';
 
 import { AuthService, type SessionMeta } from '../auth/auth.service';
@@ -35,6 +35,8 @@ export interface DisplayState {
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 const MAX_PIN_ATTEMPTS = 5;
 const PIN_LOCK_MS = 5 * 60 * 1000;
+const MAX_DEVICE_PIN_ATTEMPTS = 10;
+const DEVICE_PIN_LOCK_MS = 5 * 60 * 1000;
 
 function sha256(value: string) {
   return createHash('sha256').update(value).digest('hex');
@@ -42,6 +44,12 @@ function sha256(value: string) {
 
 @Injectable()
 export class PosService {
+  /** Intentos fallidos de PIN por dispositivo+IP (en memoria, por proceso). */
+  private readonly devicePinAttempts = new Map<
+    string,
+    { count: number; blockedUntil: number }
+  >();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
@@ -172,16 +180,27 @@ export class PosService {
     };
   }
 
-  /** Datos de la caja vinculada y miembros con PIN para el desbloqueo. */
-  async deviceSession(token: string | undefined) {
-    const device = await this.requireDevice(token);
+  /** Miembros activos permitidos en la caja/dispositivo. */
+  private deviceMemberWhere(device: {
+    organizationId: string;
+    branchId: string | null;
+  }) {
+    return {
+      organizationId: device.organizationId,
+      isActive: true,
+      user: { isActive: true, isPlatformAdmin: false },
+      ...(device.branchId
+        ? { OR: [{ branchId: null }, { branchId: device.branchId }] }
+        : {}),
+    };
+  }
 
+  private async deviceMembers(device: {
+    organizationId: string;
+    branchId: string | null;
+  }) {
     const memberships = await this.prisma.membership.findMany({
-      where: {
-        organizationId: device.organizationId,
-        isActive: true,
-        user: { isActive: true },
-      },
+      where: this.deviceMemberWhere(device),
       select: {
         userId: true,
         username: true,
@@ -192,18 +211,26 @@ export class PosService {
       orderBy: { createdAt: 'asc' },
     });
 
+    return memberships.map((membership) => ({
+      id: membership.userId,
+      name: membership.user.name,
+      username: membership.username,
+      roles: membership.roles,
+      hasPin: Boolean(membership.pinHash),
+    }));
+  }
+
+  /** Datos de la caja vinculada y miembros con PIN para el desbloqueo. */
+  async deviceSession(token: string | undefined) {
+    const device = await this.requireDevice(token);
+
     return {
+      deviceId: device.id,
       organizationName: device.organization.name,
       branchId: device.branchId,
       branchName: device.branch?.name ?? null,
       deviceName: device.name,
-      members: memberships.map((membership) => ({
-        id: membership.userId,
-        name: membership.user.name,
-        username: membership.username,
-        roles: membership.roles,
-        hasPin: Boolean(membership.pinHash),
-      })),
+      members: await this.deviceMembers(device),
     };
   }
 
@@ -218,16 +245,81 @@ export class PosService {
 
     const membership = await this.prisma.membership.findFirst({
       where: {
+        ...this.deviceMemberWhere(device),
         userId,
-        organizationId: device.organizationId,
-        isActive: true,
-        user: { isActive: true },
       },
     });
 
     if (!membership) {
       throw new UnauthorizedException('Credenciales inválidas');
     }
+
+    await this.verifyMembershipPin(membership, pin, device.id, meta);
+
+    const session = await this.auth.issuePosSession(
+      userId,
+      device.organizationId,
+      meta,
+    );
+
+    return {
+      ...session,
+      branchId: device.branchId,
+      organizationName: device.organization.name,
+    };
+  }
+
+  private pinDeviceKey(deviceId: string, meta: SessionMeta) {
+    return `${deviceId}:${meta.ip?.trim() || 'unknown'}`;
+  }
+
+  private assertDevicePinAllowed(deviceId: string, meta: SessionMeta) {
+    const key = this.pinDeviceKey(deviceId, meta);
+    const state = this.devicePinAttempts.get(key);
+
+    if (!state) return;
+
+    if (state.blockedUntil > Date.now()) {
+      throw new ForbiddenException(
+        'Demasiados intentos de PIN en este dispositivo. Espera unos minutos.',
+      );
+    }
+
+    this.devicePinAttempts.delete(key);
+  }
+
+  private registerDevicePinFailure(deviceId: string, meta: SessionMeta) {
+    const key = this.pinDeviceKey(deviceId, meta);
+    const current = this.devicePinAttempts.get(key);
+    const count = (current?.count ?? 0) + 1;
+
+    if (count >= MAX_DEVICE_PIN_ATTEMPTS) {
+      this.devicePinAttempts.set(key, {
+        count: 0,
+        blockedUntil: Date.now() + DEVICE_PIN_LOCK_MS,
+      });
+      return;
+    }
+
+    this.devicePinAttempts.set(key, { count, blockedUntil: 0 });
+  }
+
+  private clearDevicePinFailures(deviceId: string, meta: SessionMeta) {
+    this.devicePinAttempts.delete(this.pinDeviceKey(deviceId, meta));
+  }
+
+  private async verifyMembershipPin(
+    membership: {
+      id: string;
+      pinHash: string | null;
+      pinAttempts: number;
+      pinLockedUntil: Date | null;
+    },
+    pin: string,
+    deviceId: string,
+    meta: SessionMeta,
+  ) {
+    this.assertDevicePinAllowed(deviceId, meta);
 
     if (!membership.pinHash) {
       throw new BadRequestException(
@@ -244,6 +336,7 @@ export class PosService {
     const valid = await verify(membership.pinHash, pin);
 
     if (!valid) {
+      this.registerDevicePinFailure(deviceId, meta);
       const attempts = membership.pinAttempts + 1;
       const locked = attempts >= MAX_PIN_ATTEMPTS;
 
@@ -264,54 +357,12 @@ export class PosService {
       );
     }
 
+    this.clearDevicePinFailures(deviceId, meta);
+
     await this.prisma.membership.update({
       where: { id: membership.id },
       data: { pinAttempts: 0, pinLockedUntil: null },
     });
-
-    const session = await this.auth.issuePosSession(
-      userId,
-      device.organizationId,
-      meta,
-    );
-
-    return {
-      ...session,
-      branchId: device.branchId,
-      organizationName: device.organization.name,
-    };
-  }
-
-  /** Define o cambia el PIN de una membresía. */
-  async setPin(
-    organizationId: string | null,
-    userId: string,
-    pin: string,
-  ) {
-    if (!organizationId) {
-      throw new BadRequestException('La sesión no tiene un negocio activo');
-    }
-
-    const membership = await this.prisma.membership.findFirst({
-      where: { userId, organizationId, isActive: true },
-      select: { id: true },
-    });
-
-    if (!membership) {
-      throw new NotFoundException('El usuario no pertenece al negocio');
-    }
-
-    await this.prisma.membership.update({
-      where: { id: membership.id },
-      data: {
-        pinHash: await hash(pin),
-        pinUpdatedAt: new Date(),
-        pinAttempts: 0,
-        pinLockedUntil: null,
-      },
-    });
-
-    return { ok: true };
   }
 
   listDevices(organizationId: string | null) {
