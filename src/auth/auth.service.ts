@@ -317,6 +317,10 @@ export class AuthService {
    * - Con subdominio: usuario o correo dentro de esa organización.
    * - Sin subdominio: se prefiere la membresía de dueño; el login decide
    *   después si permite la entrada.
+   *
+   * Acepta el nombre de usuario sin distinguir mayúsculas/minúsculas y también
+   * busca el espejo legado `User.username`, para que las cuentas creadas antes
+   * de separar `Membership.username` sigan pudiendo entrar con usuario.
    */
   private async resolveLoginMembership(
     identifier: string,
@@ -333,9 +337,30 @@ export class AuthService {
         },
         user: {
           isActive: true,
-          ...(email ? { email } : {}),
+          ...(email
+            ? { email: { equals: email, mode: 'insensitive' } }
+            : {}),
         },
-        ...(email ? {} : { username: identifier }),
+        ...(email
+          ? {}
+          : {
+              OR: [
+                {
+                  username: {
+                    equals: identifier,
+                    mode: 'insensitive',
+                  },
+                },
+                {
+                  user: {
+                    username: {
+                      equals: identifier,
+                      mode: 'insensitive',
+                    },
+                  },
+                },
+              ],
+            }),
       },
       include: { user: true, organization: true },
       orderBy: [{ isOwner: 'desc' }, { createdAt: 'asc' }],
@@ -576,7 +601,10 @@ export class AuthService {
         user.memberships[0];
 
     if (!membership) {
-      return { kind: 'error', reason: 'no_membership' };
+      // En un subdominio, una cuenta de Google vinculada a personal de otro
+      // negocio no tiene acceso a este: se trata como cuenta no vinculada para
+      // que el callback pueda abrir una sesión de comensal en este negocio.
+      return { kind: 'error', reason: tenant ? 'not_linked' : 'no_membership' };
     }
 
     // En el dominio principal solo entran dueños, ADMIN o plataforma.

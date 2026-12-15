@@ -77,11 +77,26 @@ function createController(options: {
     verify: jest.fn().mockResolvedValue(true),
   } as unknown as TurnstileService;
 
+  const customers = {
+    loginWithGoogle: jest.fn().mockResolvedValue({
+      accessToken: 'customer-access',
+      refreshToken: 'customer-refresh',
+    }),
+    createGoogleHandoff: jest.fn().mockResolvedValue('customer-handoff'),
+  };
+
   return {
-    controller: new AuthController(auth, google, config, turnstile),
+    controller: new AuthController(
+      auth,
+      google,
+      config,
+      turnstile,
+      customers as never,
+    ),
     auth,
     google,
     turnstile,
+    customers,
   };
 }
 
@@ -154,6 +169,93 @@ describe('AuthController — Google OAuth', () => {
     );
     expect(res.redirect).toHaveBeenCalledWith(
       'http://naranja-pimienta.mishef.co/dashboard',
+    );
+  });
+
+  it('registra o inicia como comensal si Google no está vinculado al negocio', async () => {
+    const { controller, customers } = createController({
+      result: { kind: 'error', reason: 'not_linked' },
+    });
+    const res = responseMock();
+
+    await controller.googleCallback(
+      requestMock({
+        np_oauth_state: 'state-123',
+        np_oauth_verifier: 'verifier-456',
+        np_oauth_tenant: 'naranja-pimienta',
+      }),
+      res as unknown as Response,
+      'code',
+      'state-123',
+    );
+
+    expect(customers.loginWithGoogle).toHaveBeenCalledWith(
+      profile,
+      { slug: 'naranja-pimienta' },
+      expect.anything(),
+    );
+    expect(customers.createGoogleHandoff).toHaveBeenCalledWith({
+      accessToken: 'customer-access',
+      refreshToken: 'customer-refresh',
+    });
+    expect(res.redirect).toHaveBeenCalledWith(
+      'http://naranja-pimienta.mishef.co/api/customer-auth/google/callback?code=customer-handoff',
+    );
+    expect(res.cookie).not.toHaveBeenCalledWith(
+      'np_at',
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it('conserva el puerto local al volver al subdominio', async () => {
+    const localConfig = {
+      get: (key: string) => {
+        if (key === 'WEB_ORIGIN') return 'http://app.mishef.localhost:3000';
+        if (key === 'TENANT_DOMAIN') return 'mishef.localhost';
+        if (key === 'NODE_ENV') return 'development';
+        return undefined;
+      },
+    } as unknown as ConfigService;
+    const auth = {
+      loginWithGoogle: jest
+        .fn()
+        .mockResolvedValue({ kind: 'error', reason: 'not_linked' }),
+    } as unknown as AuthService;
+    const google = {
+      isConfigured: true,
+      fetchProfile: jest.fn().mockResolvedValue(profile),
+    } as unknown as GoogleOauthService;
+    const turnstile = { enabled: false } as unknown as TurnstileService;
+    const customers = {
+      loginWithGoogle: jest.fn().mockResolvedValue({
+        accessToken: 'customer-access',
+        refreshToken: 'customer-refresh',
+      }),
+      createGoogleHandoff: jest.fn().mockResolvedValue('customer-handoff'),
+    };
+    const controller = new AuthController(
+      auth,
+      google,
+      localConfig,
+      turnstile,
+      customers as never,
+    );
+    const res = responseMock();
+
+    await controller.googleCallback(
+      requestMock({
+        np_oauth_state: 'state-123',
+        np_oauth_verifier: 'verifier-456',
+        np_oauth_tenant: 'eggsy',
+      }),
+      res as unknown as Response,
+      'code',
+      'state-123',
+    );
+
+    expect(res.redirect).toHaveBeenCalledWith(
+      'http://eggsy.mishef.localhost:3000/api/customer-auth/google/callback?code=customer-handoff',
     );
   });
 

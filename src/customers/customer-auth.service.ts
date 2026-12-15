@@ -17,6 +17,7 @@ import { MailService } from '../mail/mail.service';
 import { verificationEmail, passwordResetEmail } from '../mail/mail.templates';
 import { PrismaService } from '../prisma/prisma.service';
 import type { JwtCustomer, CustomerSessionMeta } from '../auth/customer.types';
+import type { GoogleProfile } from '../auth/google-oauth.service';
 import {
   ForgotCustomerPasswordDto,
   LoginCustomerDto,
@@ -187,6 +188,171 @@ export class CustomerAuthService {
     });
 
     return { customer: publicCustomer, ...session };
+  }
+
+  /**
+   * Inicia sesión o registra como comensal con una cuenta de Google verificada.
+   *
+   * Se usa cuando la cuenta de Google no corresponde a un usuario del personal
+   * del negocio. Si el correo ya existe como cliente del negocio se reutiliza
+   * esa cuenta; si no, se crea una cuenta de comensal con el correo verificado
+   * por Google.
+   */
+  async loginWithGoogle(
+    profile: GoogleProfile,
+    input: { slug?: string; host?: string },
+    meta: CustomerSessionMeta = {},
+  ) {
+    if (!profile.emailVerified) {
+      throw new UnauthorizedException(
+        'Google no ha verificado ese correo, así que no podemos iniciar sesión.',
+      );
+    }
+
+    const organization = await this.resolveOrganization(input);
+    if (!organization.isActive) {
+      throw new NotFoundException('Negocio no encontrado');
+    }
+
+    const email = profile.email.trim().toLowerCase();
+    const existing = await this.prisma.customer.findUnique({
+      where: {
+        organizationId_email: {
+          organizationId: organization.id,
+          email,
+        },
+      },
+    });
+
+    let customer;
+    let created = false;
+
+    if (existing) {
+      if (existing.status !== 'ACTIVE') {
+        throw new ForbiddenException('Tu cuenta de cliente está bloqueada');
+      }
+
+      customer = await this.prisma.customer.update({
+        where: { id: existing.id },
+        data: {
+          lastLoginAt: new Date(),
+          ...(existing.emailVerified ? {} : { emailVerified: true }),
+        },
+        select: PUBLIC_CUSTOMER_SELECT,
+      });
+    } else {
+      // La cuenta se creó con Google: la contraseña es aleatoria e inservible;
+      // el comensal puede definir una con "Olvidé mi contraseña" si la quiere.
+      const passwordHash = await hash(randomBytes(32).toString('hex'));
+      const name =
+        profile.name?.trim() || email.split('@')[0]?.trim() || 'Cliente';
+
+      try {
+        customer = await this.prisma.customer.create({
+          data: {
+            organizationId: organization.id,
+            email,
+            passwordHash,
+            name,
+            emailVerified: true,
+            consentAt: new Date(),
+            consentVersion: 'google-oauth',
+          },
+          select: PUBLIC_CUSTOMER_SELECT,
+        });
+        created = true;
+      } catch (error) {
+        // Otra petición simultánea pudo crear la cuenta con el mismo correo.
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002'
+        ) {
+          const raced = await this.prisma.customer.findUnique({
+            where: {
+              organizationId_email: {
+                organizationId: organization.id,
+                email,
+              },
+            },
+            select: PUBLIC_CUSTOMER_SELECT,
+          });
+
+          if (!raced) throw error;
+          if (raced.status !== 'ACTIVE') {
+            throw new ForbiddenException('Tu cuenta de cliente está bloqueada');
+          }
+
+          customer = await this.prisma.customer.update({
+            where: { id: raced.id },
+            data: { lastLoginAt: new Date() },
+            select: PUBLIC_CUSTOMER_SELECT,
+          });
+        } else {
+          throw error;
+        }
+      }
+
+      if (created) {
+        await this.prisma.loyaltyAccount
+          .upsert({
+            where: { customerId: customer.id },
+            create: {
+              organizationId: organization.id,
+              customerId: customer.id,
+            },
+            update: {},
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    const session = await this.issueSession(customer, meta);
+    return { customer, ...session, created };
+  }
+
+  /** Firma un código temporal para entregar la sesión al BFF del subdominio. */
+  async createGoogleHandoff(input: {
+    accessToken: string;
+    refreshToken: string;
+  }): Promise<string> {
+    return this.jwt.signAsync(
+      {
+        typ: 'customer_google_handoff',
+        accessToken: input.accessToken,
+        refreshToken: input.refreshToken,
+      },
+      { secret: this.accessSecret(), expiresIn: '2m' },
+    );
+  }
+
+  /** Canjea el código temporal del login con Google por la sesión del comensal. */
+  async exchangeGoogleHandoff(code: string) {
+    let payload: {
+      typ?: string;
+      accessToken?: string;
+      refreshToken?: string;
+    };
+
+    try {
+      payload = await this.jwt.verifyAsync(code, {
+        secret: this.accessSecret(),
+      });
+    } catch {
+      throw new UnauthorizedException('Código de Google inválido o expirado');
+    }
+
+    if (
+      payload.typ !== 'customer_google_handoff' ||
+      !payload.accessToken ||
+      !payload.refreshToken
+    ) {
+      throw new UnauthorizedException('Código de Google inválido o expirado');
+    }
+
+    return {
+      accessToken: payload.accessToken,
+      refreshToken: payload.refreshToken,
+    };
   }
 
   // --------------------------------------------------------------------------

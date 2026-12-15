@@ -82,6 +82,14 @@ export class LoginCustomerDto extends CustomerTenantDto {
   turnstileToken?: string;
 }
 
+/** Código temporal que entrega el callback de Google al BFF del subdominio. */
+export class ExchangeCustomerGoogleDto {
+  @IsString()
+  @MinLength(20)
+  @MaxLength(4096)
+  code!: string;
+}
+
 export class UpdateCustomerDto {
   @IsOptional()
   @IsString()

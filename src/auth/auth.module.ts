@@ -3,6 +3,7 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { InventoryModule } from '../inventory/inventory.module';
 import { BillingModule } from '../billing/billing.module';
+import { CustomersModule } from '../customers/customers.module';
 import { JwtModule } from '@nestjs/jwt';
 
 import { AuthService } from './auth.service';
@@ -17,6 +18,7 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
     PrismaModule,
     ConfigModule,
     BillingModule,
+    CustomersModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

@@ -180,7 +180,12 @@ describe('AuthService', () => {
 
     expect(prisma.membership.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({ username: 'mesero' }),
+        where: expect.objectContaining({
+          OR: [
+            { username: { equals: 'mesero', mode: 'insensitive' } },
+            { user: { username: { equals: 'mesero', mode: 'insensitive' } } },
+          ],
+        }),
       }),
     );
     expect(result).toMatchObject({ user: { id: 'user-1' } });
@@ -201,7 +206,9 @@ describe('AuthService', () => {
     expect(prisma.membership.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          user: expect.objectContaining({ email: 'ana@naranjapimienta.cafe' }),
+          user: expect.objectContaining({
+            email: { equals: 'ana@naranjapimienta.cafe', mode: 'insensitive' },
+          }),
         }),
       }),
     );

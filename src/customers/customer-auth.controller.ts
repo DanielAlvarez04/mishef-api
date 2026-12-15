@@ -20,6 +20,7 @@ import type { CustomerSessionMeta, JwtCustomer } from '../auth/customer.types';
 import { TurnstileService } from '../common/turnstile.service';
 import { CustomerAuthService } from './customer-auth.service';
 import {
+  ExchangeCustomerGoogleDto,
   ForgotCustomerPasswordDto,
   LoginCustomerDto,
   RegisterCustomerDto,
@@ -60,6 +61,16 @@ export class CustomerAuthController {
   async login(@Body() dto: LoginCustomerDto, @Req() req: Request) {
     await this.verifyTurnstile(dto.turnstileToken, req);
     return this.auth.login(dto, this.meta(req));
+  }
+
+  @ApiOperation({
+    summary: 'Canjear el código temporal del inicio de sesión con Google',
+  })
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @Post('google/exchange')
+  exchangeGoogleHandoff(@Body() dto: ExchangeCustomerGoogleDto) {
+    return this.auth.exchangeGoogleHandoff(dto.code);
   }
 
   @ApiOperation({ summary: 'Renovar la sesión de comensal' })

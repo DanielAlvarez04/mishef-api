@@ -14,6 +14,7 @@ import {
   HttpStatus,
   ServiceUnavailableException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { Response, Request } from 'express';
 import { Throttle } from '@nestjs/throttler';
@@ -40,6 +41,7 @@ import { ApiTags, ApiOperation } from '@nestjs/swagger';
 import { permissionsForRoles } from '../common/permissions';
 import { isResolvableTenantSlug, normalizeSlug } from '../common/slug';
 import { TurnstileService } from '../common/turnstile.service';
+import { CustomerAuthService } from '../customers/customer-auth.service';
 
 const ACCESS_TOKEN_COOKIE = 'np_at';
 const REFRESH_TOKEN_COOKIE = 'np_rt';
@@ -58,6 +60,7 @@ export class AuthController {
     private google: GoogleOauthService,
     private config: ConfigService,
     private turnstile: TurnstileService,
+    private customers: CustomerAuthService,
   ) {}
 
   @ApiOperation({ summary: 'Iniciar sesión' })
@@ -171,9 +174,19 @@ export class AuthController {
     this.clearOAuthCookies(res);
 
     // El login de un subdominio vuelve a su propio host; el resto, al principal.
+    // En local se conserva el puerto de `WEB_ORIGIN` (`http://app.mishef.localhost:3000`).
+    const webUrl = new URL(webOrigin);
+    const isLocalHost = (host: string) =>
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host === '127.0.0.1';
+    const webPort =
+      webUrl.port && isLocalHost(webUrl.hostname) && isLocalHost(tenantDomain)
+        ? `:${webUrl.port}`
+        : '';
     const redirectOrigin =
       tenant && !isLinkFlow
-        ? `${new URL(webOrigin).protocol}//${tenant}.${tenantDomain}`
+        ? `${webUrl.protocol}//${tenant}.${tenantDomain}${webPort}`
         : webOrigin;
 
     const fail = (reason: string) =>
@@ -235,6 +248,35 @@ export class AuthController {
     );
 
     if (result.kind === 'error') {
+      // En el subdominio de un negocio, si la cuenta de Google no está
+      // vinculada a un usuario del personal, se inicia o registra como
+      // comensal del negocio. La sesión de comensal usa sus propias cookies
+      // first-party, así que se entrega mediante un código temporal al BFF
+      // del subdominio.
+      if (result.reason === 'not_linked' && tenant) {
+        try {
+          const customer = await this.customers.loginWithGoogle(
+            profile,
+            { slug: tenant },
+            this.metaFrom(req),
+          );
+          const handoff = await this.customers.createGoogleHandoff({
+            accessToken: customer.accessToken,
+            refreshToken: customer.refreshToken,
+          });
+
+          return res.redirect(
+            `${redirectOrigin}/api/customer-auth/google/callback?code=${encodeURIComponent(handoff)}`,
+          );
+        } catch (error) {
+          return fail(
+            error instanceof ForbiddenException
+              ? 'google_customer_blocked'
+              : 'google_customer_failed',
+          );
+        }
+      }
+
       return fail(`google_${result.reason}`);
     }
 
