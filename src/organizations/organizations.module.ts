@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../prisma/prisma.module';
+import { FeaturesModule } from '../features/features.module';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { VerifiedEmailGuard } from '../auth/guards/verified-email.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
@@ -9,7 +10,7 @@ import { OrganizationsService } from './organizations.service';
 import { CloudflareHostnamesService } from './cloudflare-hostnames.service';
 
 @Module({
-  imports: [PrismaModule],
+  imports: [PrismaModule, FeaturesModule],
   controllers: [OrganizationsController, PublicTenantController],
   providers: [
     OrganizationsService,

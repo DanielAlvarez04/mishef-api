@@ -1,6 +1,7 @@
 import {
   ArrayMaxSize,
   IsArray,
+  IsBoolean,
   IsEnum,
   IsInt,
   IsNumber,
@@ -29,6 +30,11 @@ export class CreatePosDraftDto {
   @IsOptional()
   @IsEnum(OrderChannel)
   channel?: OrderChannel;
+
+  /** Distingue Mostrador (`false`) de Para llevar (`true`) en canal COUNTER. */
+  @IsOptional()
+  @IsBoolean()
+  isTakeaway?: boolean;
 
   @IsOptional()
   @IsString()

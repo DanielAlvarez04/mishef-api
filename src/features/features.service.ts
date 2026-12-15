@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import {
   DEFAULT_FEATURES,
   FEATURE_KEYS,
+  featuresForGoals,
   isFeatureEnabled,
   normalizeFeatureOverrides,
 } from '../common/features';
@@ -46,17 +47,26 @@ export class FeaturesService {
 
     const organization = await this.prisma.organization.findUnique({
       where: { id: organizationId },
-      select: { featureOverrides: true },
+      select: { featureOverrides: true, goals: true },
     });
 
     if (!organization) return { ...DEFAULT_FEATURES };
 
     const overrides = normalizeFeatureOverrides(organization.featureOverrides);
-    const features = { ...DEFAULT_FEATURES, ...overrides };
+    const features = {
+      ...DEFAULT_FEATURES,
+      ...featuresForGoals(organization.goals),
+      ...overrides,
+    };
 
     this.cache.set(organizationId, { at: Date.now(), features });
 
     return features;
+  }
+
+  /** Descarta la caché de una organización tras cambiar sus objetivos. */
+  invalidate(organizationId: string) {
+    this.cache.delete(organizationId);
   }
 
   async isEnabled(
@@ -85,6 +95,7 @@ export class FeaturesService {
         name: true,
         slug: true,
         featureOverrides: true,
+        goals: true,
       },
       orderBy: { name: 'asc' },
       take: 500,
@@ -95,6 +106,7 @@ export class FeaturesService {
       name: organization.name,
       slug: organization.slug,
       overrides: normalizeFeatureOverrides(organization.featureOverrides),
+      goalFeatures: featuresForGoals(organization.goals),
     }));
   }
 

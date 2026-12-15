@@ -97,14 +97,14 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     label: "Finanzas",
     group: "application",
     path: "/finance",
-    default: false,
+    default: true,
   },
   {
     key: "attendance",
     label: "Asistencia",
     group: "application",
     path: "/attendance",
-    default: false,
+    default: true,
   },
   {
     key: "waste",
@@ -125,7 +125,7 @@ export const FEATURE_CATALOG: FeatureDefinition[] = [
     label: "Proveedores",
     group: "application",
     path: "/suppliers",
-    default: false,
+    default: true,
   },
   {
     key: "intel",
@@ -185,6 +185,48 @@ export const DEFAULT_FEATURES: Record<string, boolean> = Object.fromEntries(
 );
 
 export const FEATURE_KEYS = new Set(FEATURE_CATALOG.map((feature) => feature.key));
+
+/**
+ * Funciones que activa cada objetivo del onboarding.
+ *
+ * Los objetivos son la respuesta a «¿Qué uso le darás a la app?». Las claves
+ * que no existen en el catálogo se ignoran. Los overrides explícitos del
+ * superadmin (`featureOverrides`) tienen prioridad sobre esto.
+ */
+export const GOAL_FEATURES: Record<string, readonly string[]> = {
+  'control de inventario': ['inventory', 'waste'],
+  'cálculo de costos y rentabilidad': ['finance'],
+  'compras y proveedores': ['suppliers', 'purchases'],
+  'control de ventas y caja': ['pos', 'pos.payments', 'reports'],
+  'control de gastos': ['finance'],
+  'administración de recetas y producción': ['catalog', 'inventory'],
+  'reducción de mermas y desperdicios': ['waste'],
+  'administración de sucursales': [],
+  'organización del personal': ['attendance'],
+  'reportes y análisis del negocio': [
+    'reports',
+    'intel',
+    'intel.notifications',
+    'intel.anomalies',
+  ],
+  otro: [],
+};
+
+/** Funciones adicionales que activan los objetivos seleccionados. */
+export function featuresForGoals(
+  goals: readonly string[] | null | undefined,
+): Record<string, boolean> {
+  const result: Record<string, boolean> = {};
+
+  for (const raw of goals ?? []) {
+    const goal = raw.trim().toLocaleLowerCase('es');
+    for (const feature of GOAL_FEATURES[goal] ?? []) {
+      if (FEATURE_KEYS.has(feature)) result[feature] = true;
+    }
+  }
+
+  return result;
+}
 
 /** Si el padre está apagado, la función hija también. */
 export const FEATURE_PARENTS: Record<string, string> = {

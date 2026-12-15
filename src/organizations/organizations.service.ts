@@ -24,6 +24,7 @@ import {
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
 import { CloudflareHostnamesService } from './cloudflare-hostnames.service';
 import { StorageService } from '../storage/storage.service';
+import { FeaturesService } from '../features/features.service';
 import { imageAssetObjectKeys, imageFallbackUrl, imageMainObjectKey } from '../uploads/image-assets';
 import {
   storeOptimizedImage,
@@ -64,6 +65,7 @@ export class OrganizationsService {
     private readonly prisma: PrismaService,
     private readonly hostnames: CloudflareHostnamesService,
     private readonly storage: StorageService,
+    private readonly features: FeaturesService,
   ) {}
 
   async current(organizationId: string | null) {
@@ -106,6 +108,9 @@ export class OrganizationsService {
       latitude: organization.latitude?.toString() ?? null,
       longitude: organization.longitude?.toString() ?? null,
       isActive: organization.isActive,
+      businessType: organization.businessType,
+      serviceTypes: organization.serviceTypes,
+      goals: organization.goals,
       useCoreSuggestions: organization.useCoreSuggestions ?? false,
       practiceMode: organization.practiceMode,
       practiceUntil: organization.practiceUntil?.toISOString() ?? null,
@@ -1171,6 +1176,10 @@ export class OrganizationsService {
           where: { id: organizationId },
           data,
         });
+
+    if (data.goals !== undefined) {
+      this.features.invalidate(organizationId);
+    }
 
     return {
       id: organization.id,

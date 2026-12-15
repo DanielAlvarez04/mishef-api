@@ -2131,6 +2131,8 @@ model PosDraft {
   /// Grupo de mesas creado al juntar desde el pedido nuevo.
   groupId          String?
   channel          OrderChannel   @default(DINE_IN)
+  /// Distingue Mostrador (`false`) de Para llevar (`true`) cuando el canal es COUNTER.
+  isTakeaway       Boolean        @default(false)
   tableNumber      String?
   tableId          String?
   customerName     String?
