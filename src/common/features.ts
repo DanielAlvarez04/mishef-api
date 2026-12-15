@@ -187,6 +187,24 @@ export const DEFAULT_FEATURES: Record<string, boolean> = Object.fromEntries(
 export const FEATURE_KEYS = new Set(FEATURE_CATALOG.map((feature) => feature.key));
 
 /**
+ * Funciones que no se exponen como módulos activables/desactivables por el
+ * negocio: apagarlas dejaría sin acceso al panel, a Configuración o a la
+ * gestión de usuarios.
+ */
+export const PROTECTED_FEATURE_KEYS: ReadonlySet<string> = new Set([
+  'dashboard',
+  'settings',
+  'users',
+]);
+
+/** Módulos que el negocio puede activar o desactivar después del onboarding. */
+export const MODULE_FEATURE_KEYS: readonly string[] = FEATURE_CATALOG
+  .map((feature) => feature.key)
+  .filter((key) => !PROTECTED_FEATURE_KEYS.has(key));
+
+export const MODULE_FEATURE_KEY_SET = new Set(MODULE_FEATURE_KEYS);
+
+/**
  * Funciones que activa cada objetivo del onboarding.
  *
  * Los objetivos son la respuesta a «¿Qué uso le darás a la app?». Las claves
@@ -211,6 +229,11 @@ export const GOAL_FEATURES: Record<string, readonly string[]> = {
   ],
   otro: [],
 };
+
+/** Funciones cuyo estado controlan los objetivos del onboarding. */
+export const GOAL_MANAGED_FEATURE_KEYS: readonly string[] = [
+  ...new Set(Object.values(GOAL_FEATURES).flat()),
+].filter((key) => FEATURE_KEYS.has(key));
 
 /** Funciones adicionales que activan los objetivos seleccionados. */
 export function featuresForGoals(
@@ -316,4 +339,37 @@ export function normalizeFeatureOverrides(
   }
 
   return result;
+}
+
+/**
+ * Calcula los overrides que deben quedar tras hacer el onboarding.
+ *
+ * Cada ejecución del onboarding vuelve a aplicar las opciones elegidas:
+ * - Los módulos ligados a algún objetivo quedan activos solo si el objetivo
+ *   correspondiente está seleccionado (los no seleccionados se desactivan
+ *   aunque estuvieran activos por default o por una edición manual previa).
+ * - Si no se eligió ningún objetivo que mapee módulos (p. ej. se omitió el
+ *   paso o solo se marcó «otro»), esos módulos vuelven a su default.
+ * - Los overrides de funciones ajenas a los objetivos se conservan.
+ */
+export function onboardingModuleOverrides(
+  goals: readonly string[] | null | undefined,
+  existingOverrides: unknown,
+): Record<string, boolean> {
+  const next = { ...normalizeFeatureOverrides(existingOverrides) };
+  const goalFeatures = featuresForGoals(goals);
+  const hasModuleGoals = Object.keys(goalFeatures).length > 0;
+
+  for (const key of GOAL_MANAGED_FEATURE_KEYS) {
+    const defaultValue = DEFAULT_FEATURES[key] ?? false;
+    const enabled = hasModuleGoals ? goalFeatures[key] === true : defaultValue;
+
+    if (enabled === defaultValue) {
+      delete next[key];
+    } else {
+      next[key] = enabled;
+    }
+  }
+
+  return next;
 }

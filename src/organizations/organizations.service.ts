@@ -1178,7 +1178,7 @@ export class OrganizationsService {
         });
 
     if (data.goals !== undefined) {
-      this.features.invalidate(organizationId);
+      await this.features.applyOnboardingModules(organizationId, data.goals);
     }
 
     return {

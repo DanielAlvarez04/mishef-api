@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -12,15 +13,18 @@ import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtUser } from '../auth/auth.service';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PlatformAdminGuard } from '../billing/platform-admin.guard';
+import { RequirePermissions } from '../common/decorators/require-permissions.decorator';
+import { RolesGuard } from '../common/guards/roles.guard';
 import {
   DEFAULT_FEATURES,
   FEATURE_CATALOG,
 } from '../common/features';
+import { SetModuleDto } from './dto/set-module.dto';
 import { FeaturesService } from './features.service';
 
 @ApiTags('features')
 @Controller()
-@UseGuards(JwtAuthGuard)
+@UseGuards(JwtAuthGuard, RolesGuard)
 export class FeaturesController {
   constructor(private readonly features: FeaturesService) {}
 
@@ -30,6 +34,22 @@ export class FeaturesController {
     if (!user.organizationId) return DEFAULT_FEATURES;
 
     return this.features.getEffective(user.organizationId);
+  }
+
+  @ApiOperation({ summary: 'Activar o desactivar un módulo del negocio' })
+  @RequirePermissions('organization:manage')
+  @Patch('features/modules')
+  setModule(@CurrentUser() user: JwtUser, @Body() dto: SetModuleDto) {
+    if (!user.organizationId) {
+      throw new BadRequestException('La sesión no tiene un negocio activo');
+    }
+
+    return this.features.setModuleEnabled(
+      user.organizationId,
+      dto.key,
+      dto.enabled,
+      user.sub,
+    );
   }
 
   @ApiOperation({ summary: 'Matriz de funciones para el superadmin' })

@@ -4,6 +4,7 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { InventoryModule } from '../inventory/inventory.module';
 import { BillingModule } from '../billing/billing.module';
 import { CustomersModule } from '../customers/customers.module';
+import { FeaturesModule } from '../features/features.module';
 import { JwtModule } from '@nestjs/jwt';
 
 import { AuthService } from './auth.service';
@@ -19,6 +20,7 @@ import { JwtAuthGuard } from './guards/jwt-auth.guard';
     ConfigModule,
     BillingModule,
     CustomersModule,
+    FeaturesModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],

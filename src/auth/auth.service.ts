@@ -35,6 +35,7 @@ import {
 import { MailService } from '../mail/mail.service';
 import type { GoogleProfile } from './google-oauth.service';
 import { InventoryService } from '../inventory/inventory.service';
+import { FeaturesService } from '../features/features.service';
 import { BillingService } from '../billing/billing.service';
 import {
   loginAlertEmail,
@@ -196,6 +197,7 @@ export class AuthService {
     private readonly mail: MailService,
     private readonly inventory?: InventoryService,
     @Optional() private readonly billing?: BillingService,
+    @Optional() private readonly features?: FeaturesService,
   ) {}
 
   // --------------------------------------------------------------------------
@@ -1577,6 +1579,12 @@ export class AuthService {
         data: { onboardedAt: user.onboardedAt ?? new Date() },
       });
     });
+
+    // Cada vez que se completa (o repite) el onboarding, los módulos vuelven a
+    // reflejar los objetivos elegidos aunque se hayan cambiado a mano después.
+    if (organizationId && this.features) {
+      await this.features.applyOnboardingModules(organizationId);
+    }
 
     return { onboarded: true, slug: slug ?? organization?.slug ?? null };
   }

@@ -1,12 +1,18 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
 import {
   DEFAULT_FEATURES,
   FEATURE_KEYS,
+  MODULE_FEATURE_KEY_SET,
   featuresForGoals,
   isFeatureEnabled,
   normalizeFeatureOverrides,
+  onboardingModuleOverrides,
 } from '../common/features';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -67,6 +73,91 @@ export class FeaturesService {
   /** Descarta la caché de una organización tras cambiar sus objetivos. */
   invalidate(organizationId: string) {
     this.cache.delete(organizationId);
+  }
+
+  /**
+   * Vuelve a aplicar los módulos derivados de los objetivos del onboarding.
+   *
+   * Se llama al completar el onboarding (también cuando se repite) y cuando
+   * cambian los objetivos, para que las respuestas elegidas tengan prioridad
+   * sobre activaciones/desactivaciones manuales previas.
+   */
+  async applyOnboardingModules(
+    organizationId: string,
+    goals?: readonly string[] | null,
+  ): Promise<Record<string, boolean> | null> {
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { goals: true, featureOverrides: true },
+    });
+
+    if (!organization) return null;
+
+    const current = normalizeFeatureOverrides(organization.featureOverrides);
+    const next = onboardingModuleOverrides(
+      goals ?? organization.goals,
+      current,
+    );
+
+    if (!sameOverrides(current, next)) {
+      await this.prisma.organization.update({
+        where: { id: organizationId },
+        data: { featureOverrides: next as Prisma.InputJsonValue },
+      });
+    }
+
+    this.cache.delete(organizationId);
+    return this.getEffective(organizationId);
+  }
+
+  /** Activa o desactiva un módulo del negocio desde Configuración. */
+  async setModuleEnabled(
+    organizationId: string,
+    key: string,
+    enabled: boolean,
+    actorUserId: string,
+  ): Promise<Record<string, boolean>> {
+    if (!MODULE_FEATURE_KEY_SET.has(key)) {
+      throw new BadRequestException(`Módulo desconocido: ${key}`);
+    }
+
+    const organization = await this.prisma.organization.findUnique({
+      where: { id: organizationId },
+      select: { id: true, featureOverrides: true },
+    });
+
+    if (!organization) {
+      throw new NotFoundException('Organización no encontrada');
+    }
+
+    const current = normalizeFeatureOverrides(organization.featureOverrides);
+
+    if (current[key] === enabled) {
+      return this.getEffective(organizationId);
+    }
+
+    const next = { ...current, [key]: enabled };
+
+    await this.prisma.organization.update({
+      where: { id: organizationId },
+      data: { featureOverrides: next as Prisma.InputJsonValue },
+    });
+
+    this.cache.delete(organizationId);
+
+    await this.prisma.auditLog.create({
+      data: {
+        organizationId,
+        userId: actorUserId,
+        action: 'organization.module.updated',
+        entity: 'Organization',
+        entityId: organizationId,
+        oldValues: current as Prisma.InputJsonValue,
+        newValues: next as Prisma.InputJsonValue,
+      },
+    });
+
+    return this.getEffective(organizationId);
   }
 
   async isEnabled(

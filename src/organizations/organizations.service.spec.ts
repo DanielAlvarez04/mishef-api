@@ -53,7 +53,10 @@ function createMocks() {
     prisma as unknown as PrismaService,
     hostnames as never,
     storage as never,
-    { invalidate: jest.fn() } as never,
+    {
+      invalidate: jest.fn(),
+      applyOnboardingModules: jest.fn(),
+    } as never,
   );
 
   return { service, prisma, hostnames };

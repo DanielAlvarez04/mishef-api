@@ -10,7 +10,9 @@ import { PrismaService } from '../prisma/prisma.service';
 const ACCESS_SECRET = 'access-secret';
 const REFRESH_SECRET = 'refresh-secret';
 
-function createMocks() {
+function createMocks(
+  options: { features?: { applyOnboardingModules: jest.Mock } } = {},
+) {
   const prisma: Record<string, any> = {
     user: {
       findUnique: jest.fn(),
@@ -93,9 +95,12 @@ function createMocks() {
     jwt as unknown as JwtService,
     config,
     mail as unknown as MailService,
+    undefined,
+    undefined,
+    options.features as never,
   );
 
-  return { service, prisma, jwt, mail };
+  return { service, prisma, jwt, mail, features: options.features };
 }
 
 async function userFixture(overrides: Record<string, unknown> = {}) {
@@ -783,6 +788,26 @@ describe('AuthService', () => {
         where: { id: 'org-1' },
         data: { hasBranches: false },
       });
+    });
+
+    it('reaplica los módulos del onboarding al completarlo', async () => {
+      const features = { applyOnboardingModules: jest.fn() };
+      const { service, prisma } = createMocks({ features });
+      prisma.user.findUnique.mockResolvedValue({ onboardedAt: new Date() });
+      prisma.membership.findFirst.mockResolvedValue({
+        organizationId: 'org-1',
+        organization: {
+          name: 'Naranja Pimienta',
+          slug: 'naranja-pimienta',
+          slugChanges: 0,
+        },
+      });
+      prisma.branch.count.mockResolvedValue(1);
+      prisma.user.update.mockResolvedValue({});
+
+      await service.completeOnboarding('user-1');
+
+      expect(features.applyOnboardingModules).toHaveBeenCalledWith('org-1');
     });
 
     it('me expone si el onboarding está completo', async () => {
